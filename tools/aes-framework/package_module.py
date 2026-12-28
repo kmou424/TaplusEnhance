@@ -1,17 +1,36 @@
 #!/usr/bin/env python3
 """Package the offline patcher and its native system overlay."""
-import hashlib
+import json
+import os
 import pathlib
 import sys
 import zipfile
+
+REPO = 'https://github.com/peacegm365/TaplusEnhance'
+UPDATE_JSON_URL = os.environ.get(
+    'UPDATE_JSON_URL',
+    'https://raw.githubusercontent.com/peacegm365/TaplusEnhance/main/update.json',
+)
 
 PROP = '''id=taplus_modules
 name=传送门增强附加模块
 version={version}
 versionCode={version_code}
 author=凤莞
-description=为小米传送门添加布局捕获与媒体提取能力。 挂载状态：❌未挂载
+description=为小米传送门添加布局捕获与媒体提取能力。
+updateJson={update_url}
 '''
+
+
+def update_json(version, version_code):
+    """生成 Root 管理器读取的正式版更新描述。"""
+    data = {
+        'version': version,
+        'versionCode': int(version_code),
+        'zipUrl': f'{REPO}/releases/latest/download/Taplus-AES-Magisk-v{version}.zip',
+        'changelog': 'https://raw.githubusercontent.com/peacegm365/TaplusEnhance/main/docs/addon-changelog.md',
+    }
+    return json.dumps(data, ensure_ascii=False, indent=2) + '\n'
 
 
 def add_script(module, source, name):
@@ -29,9 +48,12 @@ def main(runtime, apktool, dex, output, version, version_code):
         raise ValueError(f'附加 DEX 缺少版本 {version}，请重新构建客户端')
     pending = output.with_suffix('.zip.tmp')
     with zipfile.ZipFile(pending, 'w', zipfile.ZIP_DEFLATED) as module:
-        module.writestr('module.prop', PROP.format(version=version, version_code=version_code))
-        for script in ('customize.sh', 'service.sh', 'post-fs-data.sh'):
+        module.writestr('module.prop', PROP.format(
+            version=version, version_code=version_code, update_url=UPDATE_JSON_URL))
+        for script in ('customize.sh', 'service.sh', 'post-fs-data.sh', 'uninstall.sh'):
             add_script(module, src / script, script)
+        add_script(module, src / 'status-check.sh', 'files/tools/status-check.sh')
+        add_script(module, src / 'mount-ns.sh', 'files/tools/mount-ns.sh')
         add_script(module, src / 'mount-self.sh', 'files/tools/mount-self.sh')
         add_script(module, src / 'stage-client.sh', 'files/tools/stage-client.sh')
         add_script(module, src / 'reload.sh', 'files/tools/reload.sh')
@@ -47,10 +69,11 @@ def main(runtime, apktool, dex, output, version, version_code):
             pending.unlink()
             raise ValueError(f'安装 ZIP 校验失败：{bad_entry}')
     pending.replace(output)
-    checksum = hashlib.sha256(output.read_bytes()).hexdigest()
-    output.with_suffix('.zip.sha256').write_text(f'{checksum}  {output.name}\n', encoding='ascii')
+    # 测试包不应覆盖管理器的正式版更新源。
+    if 'Alpha' not in version and 'RC' not in version:
+        feed = src.parents[1] / 'update.json'
+        feed.write_text(update_json(version, version_code), encoding='utf-8')
     print('Module package:', output)
-    print('SHA-256:', checksum)
 
 
 if __name__ == '__main__':

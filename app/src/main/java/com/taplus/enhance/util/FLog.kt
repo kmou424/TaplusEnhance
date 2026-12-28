@@ -3,7 +3,7 @@ package com.taplus.enhance.util
 import android.os.Handler
 import android.os.HandlerThread
 import android.provider.Settings
-import com.taplus.enhance.xposed.Runtime
+import com.taplus.enhance.runtime.Runtime
 
 /** 诊断日志异步合并写入，避免在弹窗首帧和动画期间同步访问 SettingsProvider。 */
 object FLog {

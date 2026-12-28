@@ -12,8 +12,12 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 lib=$GRADLE_HOME/lib
 java=${JAVA_HOME:+$JAVA_HOME/bin/}java
+weburl="$source_dir/WebUrlWords.kt"
+if [[ ! -f "$weburl" ]]; then
+  weburl="$source_dir/../text/WebUrlWords.kt"
+fi
 "$java" -cp "$lib/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect \
   -classpath "$ANDROID_ALL_JAR:$lib/kotlin-stdlib-2.4.21.jar" -d "$work/check.jar" \
-  "$source_dir/RuleFormat.kt" "$source_dir/RuleTemplate.kt" "$source_dir/WebUrlWords.kt" "$here/CheckRules.kt"
+  "$source_dir/RuleFormat.kt" "$source_dir/RuleTemplate.kt" "$weburl" "$here/CheckRules.kt"
 "$java" -cp "$work/check.jar:$ANDROID_ALL_JAR:$lib/kotlin-stdlib-2.4.21.jar" \
   com.taplus.enhance.copydirect.CheckRulesKt "$1" "$2" "$here/fixtures"

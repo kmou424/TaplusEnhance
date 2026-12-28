@@ -1,5 +1,8 @@
 package com.taplus.enhance.popup
 
+import com.taplus.enhance.compose.ComposeOwners
+import com.taplus.enhance.model.LayoutNode
+
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.TimeInterpolator
@@ -15,12 +18,26 @@ import android.widget.RelativeLayout
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.taplus.enhance.ui.forModuleCompose
+import androidx.lifecycle.findViewTreeLifecycleOwner
+import androidx.lifecycle.findViewTreeViewModelStoreOwner
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.findViewTreeSavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.taplus.enhance.compose.forModuleCompose
 import com.taplus.enhance.util.FLog
 
 /** 在宿主截图视图上方只加入底部卡片；屏幕其余区域仍由宿主处理。 */
@@ -29,6 +46,8 @@ class PopupWindow(private val screenshotView: View?) {
     private var composeView: ComposeView? = null
     private var controlsView: FrameLayout? = null
     private var layoutFrames: LayoutInspectorView? = null
+    private var menuView: ComposeView? = null
+    private var menuOpen by mutableStateOf(false)
     private var cardSlide: ValueAnimator? = null
     private var collapsed by mutableStateOf(false)
     private val location = IntArray(2)
@@ -63,7 +82,7 @@ class PopupWindow(private val screenshotView: View?) {
             setTreeOwners(view, own)
             view.visibility = View.INVISIBLE
             view.setContent {
-                RecognitionSheet(SheetBus.model, floating, ::updateLayoutFrames) { action -> SheetBus.onUiAction(action) }
+                RecognitionSheet(SheetBus.model, floating, ::updateLayoutFrames, ::showLayoutMenu) { action -> SheetBus.onUiAction(action) }
             }
             parent.addView(view, if (floating) RelativeLayout.LayoutParams(1, 1) else
                 RelativeLayout.LayoutParams(-1, -2).apply { addRule(RelativeLayout.ALIGN_PARENT_BOTTOM) })
@@ -150,13 +169,24 @@ class PopupWindow(private val screenshotView: View?) {
         val parent = root ?: return
         val wasVisible = hasLayoutFrames()
         if (nodes.isEmpty()) {
+            menuOpen = false
             layoutFrames?.visibility = View.GONE
             if (wasVisible) screenshotView?.invalidate()
             return
         }
-        val frames = layoutFrames ?: LayoutInspectorView(parent.context, nodes) { node ->
-            val index = SheetBus.model.layoutNodes.indexOf(node)
-            if (index >= 0) SheetBus.onUiAction("layoutNode:$index")
+        val frames = layoutFrames ?: LayoutInspectorView(parent.context, nodes) { node, longPress ->
+            if (longPress) {
+                parent.getLocationOnScreen(location)
+                val dx = location[0]
+                val dy = location[1]
+                parent.getLocationInWindow(location)
+                val x = (location[0] - dx).toFloat()
+                val y = (location[1] - dy).toFloat()
+                showLayoutMenu(node, Rect(node.left + x, node.top + y, node.right + x, node.bottom + y))
+            } else {
+                val index = SheetBus.model.layoutNodes.indexOf(node)
+                if (index >= 0) SheetBus.onUiAction("layoutNode:$index")
+            }
         }.also { inspector ->
             inspector.translationZ = ((0 until parent.childCount).maxOfOrNull { parent.getChildAt(it).z } ?: 0f) + 1f
             parent.addView(inspector, RelativeLayout.LayoutParams(-1, -1))
@@ -168,6 +198,40 @@ class PopupWindow(private val screenshotView: View?) {
         frames.update(nodes, selected, accent)
         frames.visibility = View.VISIBLE
         if (!wasVisible) screenshotView?.invalidate()
+    }
+
+    private fun showLayoutMenu(node: LayoutNode, bounds: Rect) {
+        val parent = root ?: return
+        val model = SheetBus.model
+        val index = model.layoutNodes.indexOf(node)
+        if (!shown || model.closing || index < 0 || !hasLayoutFrames()) return
+        if (!model.layoutMode || model.layoutSelected != index) SheetBus.onUiAction("layoutNode:$index")
+        val menu = menuView ?: ComposeView(parent.context.forModuleCompose()).also {
+            setTreeOwners(it, owners ?: return)
+            it.z = (composeView?.z ?: 0f) + 1f
+            parent.addView(it, RelativeLayout.LayoutParams(-1, -1))
+            menuView = it
+        }
+        // 同一控件再次打开时也要重新录制原生视图背景，不能复用上次的玻璃图层。
+        menu.disposeComposition()
+        menuOpen = true
+        menu.setContent {
+            val backdrop = rememberLayerBackdrop(onDrawUnderlay = {
+                drawIntoCanvas { canvas ->
+                    val native = canvas.nativeCanvas
+                    for (child in listOfNotNull(screenshotView, layoutFrames, composeView, controlsView)) {
+                        if (!child.isShown) continue
+                        val save = native.save()
+                        try {
+                            native.translate(child.x, child.y)
+                            child.draw(native)
+                        } finally { native.restoreToCount(save) }
+                    }
+                }
+            })
+            Spacer(Modifier.fillMaxSize().layerBackdrop(backdrop))
+            LayoutMenu(node, bounds, menuOpen, backdrop) { menuOpen = false }
+        }
     }
 
     fun hasLayoutFrames(): Boolean = layoutFrames?.visibility == View.VISIBLE
@@ -317,6 +381,7 @@ class PopupWindow(private val screenshotView: View?) {
         if (!shown || !parent.isShown || !parent.isAttachedToWindow) return false
         shown = false
         exiting = true
+        menuOpen = false
         animateSheet(open = false, moveControls = true, onEnd = onEnd)
         return true
     }
@@ -339,20 +404,18 @@ class PopupWindow(private val screenshotView: View?) {
         (if (card.height > 0) card.height else root?.height ?: 0).toFloat()
 
     private fun setTreeOwners(view: View, own: ComposeOwners, restore: MutableList<() -> Unit>? = null) {
-        for (name in arrayOf(
-            "androidx.lifecycle.ViewTreeLifecycleOwner",
-            "androidx.lifecycle.ViewTreeViewModelStoreOwner",
-            "androidx.savedstate.ViewTreeSavedStateRegistryOwner",
-        )) {
-            val cls = Class.forName(name)
-            val set = cls.methods.first { it.name == "set" && it.parameterTypes.size == 2 }
-            if (restore != null) {
-                val get = cls.getMethod("get", View::class.java)
-                // Reuse an existing host owner rather than overwrite it.
-                if (get.invoke(null, view) != null) continue
-                restore.add { if (get.invoke(null, view) === own) set.invoke(null, view, null) }
-            }
-            set.invoke(null, view, own)
+        // Direct AndroidX calls survive R8. Only clear owners we installed on the host root.
+        if (restore == null || view.findViewTreeLifecycleOwner() == null) {
+            view.setViewTreeLifecycleOwner(own)
+            restore?.add { if (view.findViewTreeLifecycleOwner() === own) view.setViewTreeLifecycleOwner(null) }
+        }
+        if (restore == null || view.findViewTreeViewModelStoreOwner() == null) {
+            view.setViewTreeViewModelStoreOwner(own)
+            restore?.add { if (view.findViewTreeViewModelStoreOwner() === own) view.setViewTreeViewModelStoreOwner(null) }
+        }
+        if (restore == null || view.findViewTreeSavedStateRegistryOwner() == null) {
+            view.setViewTreeSavedStateRegistryOwner(own)
+            restore?.add { if (view.findViewTreeSavedStateRegistryOwner() === own) view.setViewTreeSavedStateRegistryOwner(null) }
         }
     }
 
@@ -367,7 +430,7 @@ class PopupWindow(private val screenshotView: View?) {
         floating = false
         floatingX = Float.NaN
         floatingY = Float.NaN
-        listOfNotNull(composeView, controlsView, layoutFrames).forEach { view ->
+        listOfNotNull(composeView, controlsView, layoutFrames, menuView).forEach { view ->
             runCatching { view.animate().cancel() }
             runCatching { root?.removeView(view) }
         }
@@ -377,6 +440,8 @@ class PopupWindow(private val screenshotView: View?) {
         composeView = null
         controlsView = null
         layoutFrames = null
+        menuView = null
+        menuOpen = false
         collapsed = false
         owners = null
         root = null

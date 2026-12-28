@@ -14,11 +14,11 @@ import com.taplus.enhance.hooks.BackTapHook
 import com.taplus.enhance.hooks.AnalyticsHook
 import com.taplus.enhance.hooks.BlacklistHook
 import com.taplus.enhance.hooks.BubbleIcon
+import com.taplus.enhance.hooks.BubbleGlassHook
 import com.taplus.enhance.hooks.CopyDirectBubbleHook
 import com.taplus.enhance.hooks.NerReplayHook
 import com.taplus.enhance.hooks.CatcherHook
 import com.taplus.enhance.hooks.CtaHook
-import com.taplus.enhance.hooks.DevModeHook
 import com.taplus.enhance.hooks.InvokeHook
 import com.taplus.enhance.hooks.MediaCaptureHook
 import com.taplus.enhance.hooks.OcrFallbackHook
@@ -30,9 +30,10 @@ import com.taplus.enhance.hooks.ServiceGuardHook
 import com.taplus.enhance.hooks.SettingsHook
 import com.taplus.enhance.hooks.ScreenHoldHook
 import com.taplus.enhance.hooks.ScreenHoldReceiver
-import com.taplus.enhance.hooks.ShareHook
 import com.taplus.enhance.hooks.ViewGifCapture
 import com.taplus.enhance.util.L
+import com.taplus.enhance.runtime.Runtime
+import com.taplus.enhance.runtime.HostWorkers
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
@@ -100,9 +101,9 @@ class ModuleEntry : XposedModule() {
         if (host != null) {
             // A live sheet, a settings page, or running host work cannot be handed over.
             // Restart the portal instead of leaving this generation half retired.
+            if (com.taplus.enhance.hooks.PortalEntry.hasLivePage()) return false
             val reason = PopupHook.reloadBlockReason(host)
                 ?: when {
-                    SettingsHook.hasLivePage() -> "portal settings page is open"
                     OcrFallbackHook.hasPendingReset() -> "OCR reset is still pending"
                     !PPOcrEngine.freezeNativeLoad() -> "PP-OCR JNI is loaded"
                     !HostWorkers.retireIfIdle() -> "portal background work is still running"
@@ -119,6 +120,7 @@ class ModuleEntry : XposedModule() {
             OcrFallbackHook.retire()
             CopyDirectBubbleHook.retire()
             RuleRepository.retire()
+            com.taplus.enhance.update.UpdateMonitor.retire()
             MediaCaptureHook.unregister()
         }
         Config.retireObservers()
@@ -210,8 +212,6 @@ class ModuleEntry : XposedModule() {
             L.bind(it)
             if (Config.addonAvailable()) MediaCaptureHook.register(it)
         }
-        runCatching { DevModeHook.install(this, param.defaultClassLoader) }
-            .onFailure { Log.e(Config.TAG, "early hook failed", it) }
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
@@ -246,9 +246,8 @@ class ModuleEntry : XposedModule() {
                     "ServiceGuard" to { a, l -> ServiceGuardHook.install(a, l) },
                     "Cta" to { a, l -> CtaHook.install(a, l) },
                     "Analytics" to { a, l -> AnalyticsHook.install(a, l) },
-                    "Share" to { a, l -> ShareHook.install(a, l) },
-                    "Settings" to { a, l -> SettingsHook.install(a, l) },
-                    "DevMode" to { a, l -> DevModeHook.install(a, l) },
+                    "PortalEntry" to { a, l -> com.taplus.enhance.hooks.PortalEntry.install(a, l) },
+                    "Clipboard" to { a, l -> SettingsHook.installClipboardEditor(a, l) },
                     "OcrFallback" to { a, l -> OcrFallbackHook.install(a, l) },
                     "ScreenHold" to { a, l -> ScreenHoldReceiver.install(a, l) },
                     "PortalStorage" to { a, l -> PortalStorageHook.install(a, l) },
@@ -257,6 +256,7 @@ class ModuleEntry : XposedModule() {
                     "ViewGif" to { a, l -> ViewGifCapture.install(a, l) },
                     "NerReplay" to { a, l -> NerReplayHook.install(a, l) },
                     "BubbleIcon" to { a, l -> BubbleIcon.install(a, l) },
+                    "BubbleGlass" to { a, l -> BubbleGlassHook.install(a, l) },
                     "CopyDirectBubble" to { a, l -> CopyDirectBubbleHook.install(a, l) },
                 )
             }

@@ -1,5 +1,8 @@
 package com.taplus.enhance.popup
 
+import com.taplus.enhance.model.MediaCapture
+import com.taplus.enhance.media.LottieHost
+
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.os.SystemClock

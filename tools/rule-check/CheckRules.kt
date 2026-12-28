@@ -1,5 +1,7 @@
 package com.taplus.enhance.copydirect
 
+import com.taplus.enhance.text.webUrls
+
 import java.io.File
 
 private fun read(file: File) = file.inputStream().use(RuleFormat::readText)

@@ -5,7 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
-import com.taplus.enhance.hooks.BubbleIcon
+import com.taplus.enhance.browser.BrowserRouting
+import com.taplus.enhance.text.joinWrappedWebUrls
+import com.taplus.enhance.text.webUrls
 import com.taplus.enhance.util.L
 import org.json.JSONObject
 
@@ -75,14 +77,14 @@ object CopyDirectEngine {
             val rule = CustomRules.read(ctx).firstOrNull {
                 it.enabled && it.template == RuleFormat.BROWSER_SEARCH && enabled(ctx, CustomRules.builtInPageKey(ctx, it)) && Regex(it.trigger).containsMatchIn(query)
             } ?: return@runCatching null
-            if (!enabled(ctx, BubbleIcon.WEBSITE_ENABLED)) return@runCatching null
-            browserSearchIntent(ctx, query, BubbleIcon.selectedBrowser(ctx))?.takeIf { it.resolveActivity(ctx.packageManager) != null }
+            if (!enabled(ctx, BrowserRouting.WEBSITE_ENABLED)) return@runCatching null
+            browserSearchIntent(ctx, query, BrowserRouting.selectedBrowser(ctx))?.takeIf { it.resolveActivity(ctx.packageManager) != null }
                 ?.let { Hit(rule.name, it, query, true, "搜索", search = true) }
         }.onFailure { L.w("CopyDirect", "custom search unavailable: $it") }.getOrNull()
         return if (search == null) regular else regular + search
     }
 
-    internal fun browserSearchIntent(ctx: Context, text: String, browser: String? = BubbleIcon.selectedBrowser(ctx) ?: BubbleIcon.defaultBrowser(ctx)): Intent? {
+    internal fun browserSearchIntent(ctx: Context, text: String, browser: String? = BrowserRouting.selectedBrowser(ctx) ?: BrowserRouting.defaultBrowser(ctx)): Intent? {
         val query = text.trim()
         if (query.isEmpty() || browser == null) return null
         for (action in arrayOf(Intent.ACTION_WEB_SEARCH, Intent.ACTION_SEARCH)) {
@@ -129,7 +131,7 @@ object CopyDirectEngine {
                 for (key in extras.keys()) putExtra(key, expand(extras.getString(key), false) ?: return null)
             }
         }
-        return if (rule.browser && pkg.isEmpty()) BubbleIcon.websiteIntent(ctx, intent) else intent
+        return if (rule.browser && pkg.isEmpty()) BrowserRouting.websiteIntent(ctx, intent) else intent
     }
 
     fun jump(ctx: Context, hit: Hit): Boolean = runCatching {

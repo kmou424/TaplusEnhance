@@ -1,11 +1,13 @@
 package com.taplus.enhance.hooks
 
+import com.taplus.enhance.reflect.*
+
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import com.taplus.enhance.config.Config
 import com.taplus.enhance.util.L
-import com.taplus.enhance.xposed.Runtime
+import com.taplus.enhance.runtime.Runtime
 import io.github.libxposed.api.XposedInterface
 
 /** Keeps the native capture listener registered while the user has long-press enabled. */
@@ -35,10 +37,59 @@ object InvokeHook {
         cl.cls(UTIL)?.method("getCatcherPressMode", Context::class.java)?.let { method ->
             api.hook(method).intercept { chain ->
                 val ctx = chain.getArg(0) as? Context
-                val mode = ctx?.let { Settings.System.getInt(it.contentResolver, "support_long_press_mode", 0) }
-                if (mode == 1 || mode == 2) mode else chain.proceed()
+                val mode = ctx?.let { Settings.System.getInt(it.contentResolver, "support_long_press_mode", -1) }
+                if (mode != null && mode in 0..2) mode else chain.proceed()
             }
         }
+
+        // The native dropdown also carries the explicit mode 0 (no long-press gesture).
+        val util = cl.cls(UTIL)
+        util?.method("getPressItems", Context::class.java)?.let { method ->
+            api.hook(method).intercept { chain ->
+                val items = (chain.proceed() as? Array<*>)?.filterIsInstance<CharSequence>().orEmpty()
+                (items + "无").toTypedArray()
+            }
+        }
+        util?.method("getPressItemIndex", Context::class.java)?.let { method ->
+            api.hook(method).intercept { chain ->
+                val ctx = chain.getArg(0) as? Context
+                if (ctx != null && Settings.System.getInt(ctx.contentResolver, "support_long_press_mode", -1) == 0) {
+                    val items = util.method("getPressItems", Context::class.java)?.invoke(null, ctx) as? Array<*>
+                    items?.lastIndex ?: chain.proceed()
+                } else chain.proceed()
+            }
+        }
+        util?.method("setCurrentPressItem", Context::class.java, String::class.java)?.let { method ->
+            api.hook(method).intercept { chain ->
+                if (chain.getArg(1) != "无") return@intercept chain.proceed()
+                val ctx = chain.getArg(0) as? Context ?: return@intercept chain.proceed()
+                util.method("setCatcherPressMode", Context::class.java, INT)?.invoke(null, ctx, 0)
+                null
+            }
+        }
+        util?.method("getCurrentPressItem", Context::class.java)?.let { method ->
+            api.hook(method).intercept { chain ->
+                val ctx = chain.getArg(0) as? Context
+                if (ctx != null && Settings.System.getInt(ctx.contentResolver, "support_long_press_mode", -1) == 0)
+                    "无" else chain.proceed()
+            }
+        }
+        util?.method("isCurrentInDoubleMode", Context::class.java)?.let { method ->
+            api.hook(method).intercept { chain ->
+                val ctx = chain.getArg(0) as? Context
+                if (ctx != null && Settings.System.getInt(ctx.contentResolver, "support_long_press_mode", -1) == 0)
+                    false else chain.proceed()
+            }
+        }
+        cl.cls("com.miui.contentextension.setting.fragment.MainSettingsFragment")
+            ?.method("setOperationMode", String::class.java)?.let { method ->
+                api.hook(method).intercept { chain ->
+                    if (chain.getArg(0) != "无") return@intercept chain.proceed()
+                    val ctx = Runtime.of(chain.getThisObject()) ?: return@intercept chain.proceed()
+                    util?.method("setCatcherPressMode", Context::class.java, INT)?.invoke(null, ctx, 0)
+                    null
+                }
+            }
 
         // 写侧：宿主关订阅后立刻重新武装
         cl.cls(UTIL)?.method("switchCatcherConfig", Context::class.java, BOOL)?.let { m ->

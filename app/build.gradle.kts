@@ -3,6 +3,7 @@ import java.security.MessageDigest
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("org.jetbrains.kotlin.plugin.serialization")
 }
 
 // 版本基线：编译脚本读这一行来拼 AlphaN / RCN
@@ -33,7 +34,8 @@ val generateReloadFingerprints = tasks.register("generateReloadFingerprints") {
             return digest.digest().joinToString("") { "%02x".format(it) }
         }
         fun shared(path: String) = path.endsWith("/Config.kt") || path.endsWith("/Reflect.kt") ||
-            path.endsWith("/Log.kt") || "/xposed/" in path || path.startsWith("resources/META-INF/xposed/")
+            path.endsWith("/Log.kt") || "/xposed/" in path || "/runtime/" in path ||
+            path.startsWith("resources/META-INF/xposed/")
         val meta = reloadOutput.get().file("taplus-reload.properties").asFile
         meta.parentFile.mkdirs()
         meta.writeText(listOf(
@@ -54,11 +56,13 @@ android {
         version = release(37) { minorApiLevel = 2 }
     }
 
+    buildFeatures { buildConfig = true }
+
     defaultConfig {
         applicationId = "io.github.peacegm365.TaplusEnhance"
         minSdk = 26
         targetSdk = 35
-        versionCode = injectedVersionCode ?: 4
+        versionCode = injectedVersionCode ?: 5
         versionName = injectedVersionName ?: "$moduleBaseVersion-alpha"
         // PP-OCRv5 ships an arm64-only native library; other ABIs use the system engine.
         ndk {
@@ -77,7 +81,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = signingConfigs.getByName("release")
         }
     }
@@ -97,8 +106,9 @@ android {
     ndkVersion = "30.0.16138531"
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        // Miuix's inline navigation APIs are compiled for JVM 21.
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
     }
 
     packaging {
@@ -116,13 +126,20 @@ android {
 dependencies {
     testImplementation("junit:junit:4.13.2")
 
+    implementation("com.google.zxing:core:3.5.3") // Long-press drag QR decoding
+
     // Xposed/LSPosed 现代 API，仅编译期，不打包进 APK
     compileOnly("io.github.libxposed:api:102.0.0")
 
-    // Compose + MIUIX（自建弹窗 UI）—— 只用 miuix 自带的缓存完整依赖链
-    implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-rc02")
-    implementation("top.yukonga.miuix.kmp:miuix-icons-android:0.9.5-rc02")
-    implementation("top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-rc02")
+    // Miuix 0.9.5-rc06 removed the legacy icon module; use its variable Symbol icon artifact.
+    implementation("com.airbnb.android:lottie:6.6.7")
+    implementation("top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-rc06")
+    implementation("top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-rc06")
+    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-rc06")
+    implementation("top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-rc06")
+    implementation("top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-rc06")
+    implementation("top.yukonga.miuix.kmp:miuix-nav-android:0.9.5-rc06")
+    implementation("top.yukonga.miuix.kmp:miuix-material-android:0.9.5-rc06")
     // APNG needs a frame decoder on hosts where ImageDecoder only exposes the default image.
     implementation("com.github.penfeizhou.android.animation:apng:3.0.5")
     implementation("com.github.penfeizhou.android.animation:awebp:3.0.5")
@@ -130,6 +147,7 @@ dependencies {
     implementation("androidx.vectordrawable:vectordrawable-animated:1.1.0")
     implementation("io.github.awxkee:avif-coder:3.0.2")
     implementation("io.github.awxkee:jxl-coder:2.6.1")
+    implementation("androidx.media3:media3-exoplayer:1.10.1")
 
     // ComponentActivity 作为 ComposeView 的 LifecycleOwner / SavedStateRegistryOwner
     implementation("androidx.activity:activity-compose:1.13.0")

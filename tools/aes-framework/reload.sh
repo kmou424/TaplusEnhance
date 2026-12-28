@@ -1,5 +1,6 @@
 #!/system/bin/sh
 set -eu
+. "${0%/*}/mount-ns.sh"
 export PATH=/system/bin:/system/xbin
 umask 077
 
@@ -22,7 +23,7 @@ check_module() {
     esac
     [ "$(getprop ro.build.fingerprint)" = "$(cat "$dir/files/framework.build" 2>/dev/null)" ] ||
         fail '系统版本已变更，请重启设备。'
-    nsenter -t 1 -m -- cmp -s "$overlay" "$framework" ||
+    in_mount_ns 1 cmp -s "$overlay" "$framework" ||
         fail '当前系统尚未挂载同一版增强框架，请重启设备。'
     cmp -s "$dir/client.jar" "$dir/system/etc/taplus/client.jar" || fail 'AES 客户端校验失败。'
 }
@@ -55,7 +56,7 @@ check_module "$dir"
 source="$dir/client.jar"
 /system/bin/sh "$dir/files/tools/stage-client.sh" "$source" || fail '无法更新 /dev 下的 AES 客户端。'
 for pid in 1 $(pidof zygote zygote64 zygote_next 2>/dev/null || :); do
-    nsenter -t "$pid" -m -- cmp -s "$source" "$CLIENT" || fail "应用运行环境 $pid 未看到新版 AES 客户端。"
+    in_mount_ns "$pid" cmp -s "$source" "$CLIENT" || fail "应用运行环境 $pid 未看到新版 AES 客户端。"
 done
 if [ "$mode" = --promote ]; then
     backup=$(mktemp -d "$BASE/.taplus-previous.XXXXXX")

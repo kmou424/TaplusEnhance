@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
     <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur,top.yukonga.miuix.kmp.glass" />
     <queries>
+        <package android:name="com.miui.contentcatcher" />
         <package android:name="com.miui.contentextension" />
     </queries>
     <application
@@ -12,15 +13,15 @@
         android:allowBackup="false"
         android:hasCode="true">
         <provider
-            android:name=".ui.HomeGestureProvider"
+            android:name=".storage.HomeGestureProvider"
             android:authorities="${applicationId}.home-gestures"
             android:exported="true" />
         <provider
-            android:name=".ui.ShareCacheProvider"
+            android:name=".storage.ShareCacheProvider"
             android:authorities="${applicationId}.share-cache"
             android:exported="true" />
         <provider
-            android:name=".ui.SharedFileProvider"
+            android:name=".storage.SharedFileProvider"
             android:authorities="${applicationId}.share"
             android:exported="false"
             android:grantUriPermissions="true" />

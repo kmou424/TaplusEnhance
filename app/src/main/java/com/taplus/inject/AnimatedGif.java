@@ -10,17 +10,17 @@ import java.util.Arrays;
 final class AnimatedGif implements FrameEncoder {
     private final DataOutputStream out;
     private final int width, height;
-    private int remaining, remainderMs;
+    private int remainderMs, frameCount;
+    private boolean finished;
     private final int[] pixels;
     private final int[] red = new int[256], green = new int[256], blue = new int[256], counts = new int[256];
     private final int[] keys = new int[8192], codes = new int[8192];
     private final byte[] block = new byte[255];
     private int size, bits, bitCount;
 
-    AnimatedGif(OutputStream stream, int width, int height, int count) throws IOException {
+    AnimatedGif(OutputStream stream, int width, int height) throws IOException {
         this.width = width;
         this.height = height;
-        remaining = count;
         pixels = new int[width * height];
         out = new DataOutputStream(stream);
         out.writeBytes("GIF89a");
@@ -32,6 +32,7 @@ final class AnimatedGif implements FrameEncoder {
     }
 
     @Override public void add(Bitmap frame, int delayMs) throws IOException {
+        if (finished) throw new IOException("GIF already finished");
         frame.getPixels(pixels, 0, width, 0, 0, width, height);
         Arrays.fill(counts, 0);
         Arrays.fill(red, 0);
@@ -67,8 +68,14 @@ final class AnimatedGif implements FrameEncoder {
             out.write(blue[i] / n);
         }
         writeIndices();
-        if (--remaining == 0) out.write(';');
+        frameCount++;
         if (out.size() > 32 * 1024 * 1024) throw new IOException("Animation too large");
+    }
+
+    @Override public void finish() throws IOException {
+        if (finished || frameCount == 0) throw new IOException("Invalid GIF completion");
+        out.write(';');
+        finished = true;
     }
 
     private void word(int value) throws IOException {

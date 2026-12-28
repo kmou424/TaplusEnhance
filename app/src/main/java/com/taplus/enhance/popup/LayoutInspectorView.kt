@@ -1,10 +1,13 @@
 package com.taplus.enhance.popup
 
+import com.taplus.enhance.model.LayoutNode
+
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 
@@ -12,7 +15,7 @@ import android.view.View
 class LayoutInspectorView(
     context: Context,
     private var nodes: List<LayoutNode>,
-    private val onPick: (LayoutNode) -> Unit,
+    private val onPick: (LayoutNode, Boolean) -> Unit,
 ) : View(context) {
     private val density = resources.displayMetrics.density
     private val origin = IntArray(2)
@@ -22,13 +25,11 @@ class LayoutInspectorView(
         strokeWidth = 2f * density
         color = Color.WHITE
     }
-    private var downNode: LayoutNode? = null
     private var selected: LayoutNode? = null
     private var accent = Color.WHITE
 
     fun update(nodes: List<LayoutNode>, selected: LayoutNode?, accent: Int) {
         if (this.nodes == nodes && this.selected == selected && this.accent == accent) return
-        if (this.nodes != nodes) downNode = null
         this.nodes = nodes
         this.selected = selected
         this.accent = accent
@@ -64,18 +65,28 @@ class LayoutInspectorView(
         .thenByDescending { (it.right - it.left).toLong() * (it.bottom - it.top) }
         .thenBy { if (it.hasText || it.hasImage) 1 else 0 })
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> downNode = hit(event.rawX, event.rawY)
-            MotionEvent.ACTION_UP -> {
-                val node = downNode
-                downNode = null
-                if (node != null && node.path == hit(event.rawX, event.rawY)?.path) post {
-                    if (isShown) onPick(node)
-                }
-            }
-            MotionEvent.ACTION_CANCEL -> downNode = null
+    private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        private var pressed: LayoutNode? = null
+
+        override fun onDown(e: MotionEvent): Boolean {
+            pressed = hit(e.rawX, e.rawY)
+            return true
         }
+
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            val node = pressed ?: return false
+            if (node == hit(e.rawX, e.rawY)) post { if (isShown) onPick(node, false) }
+            return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            val node = pressed ?: return
+            if (isShown && node in nodes) onPick(node, true)
+        }
+    }).apply { setOnDoubleTapListener(null) }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        gestures.onTouchEvent(event)
         return true
     }
 }

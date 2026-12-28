@@ -7,8 +7,19 @@ cd /work
 J=/java/bin/java
 P=/bin/python3
 A=/tools/apktool.jar
+apktool() {
+    step=$1
+    shift
+    if ! "$J" -Xmx700m -jar "$A" "$@" > apktool.log 2>&1; then
+        printf 'Apktool 失败：%s\n' "$step" >&2
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in 'I: '*) ;; *) printf '%s\n' "$line" >&2 ;; esac
+        done < apktool.log
+        exit 24
+    fi
+}
 if [ "$3" != reuse ]; then
-    "$J" -Xmx700m -jar "$A" d -f -r framework.jar -o framework
+    apktool '解码框架' d -f -r framework.jar -o framework
     factory=framework/smali/miui/contentcatcher/InterceptorFactory.smali
     "$P" /tools/check_interface.py framework/smali/miui/contentcatcher/IInterceptor.smali
     if [ "$3" = migrate ]; then
@@ -16,38 +27,44 @@ if [ "$3" != reuse ]; then
     else
         "$P" /tools/patch_factory.py "$factory"
     fi
-    "$J" -Xmx700m -jar "$A" b --api "$1" framework -o framework-rebuilt.jar
-    "$P" /tools/merge_framework.py framework.jar framework-rebuilt.jar patched-framework.jar
+    apktool '重组框架' b --api "$1" framework -o framework-rebuilt.jar
+    "$P" /tools/merge_framework.py framework.jar framework-rebuilt.jar patched-framework.jar || exit 24
 fi
 if [ ! -f base-client.jar ]; then
     if [ "$2" = 1 ]; then
-        "$J" -Xmx700m -jar "$A" d -s -r --force-manifest aes.apk -o aes-manifest
+        apktool '读取 AES 清单' d -s -r --force-manifest aes.apk -o aes-manifest
         "$P" - <<'PY'
 from xml.etree import ElementTree
 
 manifest = ElementTree.parse('aes-manifest/AndroidManifest.xml').getroot()
 package = manifest.get('package')
 if manifest.tag != 'manifest' or package != 'com.miui.contentcatcher':
-    raise SystemExit(f'AES 候选 APK 清单包名不匹配：{package!r}')
+    print(f'AES 候选 APK 清单包名不匹配：{package!r}')
+    raise SystemExit(21)
 PY
     fi
-    "$J" -Xmx700m -jar "$A" d -f -r aes.apk -o aes
-    "$P" /tools/patch_client.py aes/smali
-    "$J" -Xmx700m -jar "$A" b --api "$1" aes -o base-client.jar
-fi
-"$P" - <<'PY'
+    "$P" - <<'PY'
 import re
 from zipfile import ZipFile
+
+with ZipFile('aes.apk') as original:
+    if [entry for entry in original.namelist() if re.fullmatch(r'classes\d*\.dex', entry)] != ['classes.dex']:
+        print('Unsupported AES DEX layout')
+        raise SystemExit(21)
+PY
+    apktool '解码 AES' d -f -r aes.apk -o aes
+    "$P" /tools/patch_client.py aes/smali "${4:-false}"
+    apktool '重组 AES' b --api "$1" aes -o base-client.jar
+fi
+"$P" - <<'PY'
+from zipfile import ZipFile
 from pathlib import Path
-if Path('aes.apk').is_file():
-    with ZipFile('aes.apk') as original:
-        if [entry for entry in original.namelist() if re.fullmatch(r'classes\d*\.dex', entry)] != ['classes.dex']:
-            raise ValueError('Unsupported AES DEX layout')
 with ZipFile('base-client.jar') as client, ZipFile('client.jar', 'w') as result:
     dex = client.read('classes.dex')
     helper = Path('/tools/media.dex').read_bytes()
     if not all(d.startswith(b'dex\n') for d in (dex, helper)):
-        raise ValueError('Invalid client DEX')
+        print('Invalid client DEX')
+        raise SystemExit(24)
     result.writestr('classes.dex', dex)
     result.writestr('classes2.dex', helper)
 PY

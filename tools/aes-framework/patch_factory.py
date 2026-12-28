@@ -7,7 +7,7 @@ import sys
 HEADER = '.method public static whitelist createInterceptor(Landroid/app/Activity;)Lmiui/contentcatcher/IInterceptor;'
 NATIVE_HEADER = HEADER.replace('public static whitelist createInterceptor', 'private static taplusCreateNative')
 CLIENT_FIELD = '.field private static volatile taplusClient:Ljava/lang/reflect/Constructor;'
-WRAPPER = '''
+LEGACY_WRAPPER = '''
 .method public static whitelist createInterceptor(Landroid/app/Activity;)Lmiui/contentcatcher/IInterceptor;
     .locals 5
     :try_start_taplus
@@ -52,6 +52,55 @@ WRAPPER = '''
     return-object v0
 .end method
 '''
+
+
+BLOCKED = "Lmiui/contentcatcher/InterceptorFactory;->taplusBlocked(Landroid/app/Activity;)Z"
+BLACKLIST_METHOD = '''
+.method static taplusBlocked(Landroid/app/Activity;)Z
+    .locals 5
+    :try_start_policy
+    invoke-virtual {p0}, Landroid/app/Activity;->getContentResolver()Landroid/content/ContentResolver;
+    move-result-object v0
+    const-string v1, "taplus_blacklist"
+    invoke-static {v0, v1}, Landroid/provider/Settings$Global;->getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;
+    move-result-object v0
+    invoke-static {v0}, Landroid/text/TextUtils;->isEmpty(Ljava/lang/CharSequence;)Z
+    move-result v2
+    if-nez v2, :allow
+    new-instance v2, Lorg/json/JSONObject;
+    invoke-direct {v2, v0}, Lorg/json/JSONObject;-><init>(Ljava/lang/String;)V
+    invoke-virtual {v2, v1}, Lorg/json/JSONObject;->getJSONArray(Ljava/lang/String;)Lorg/json/JSONArray;
+    move-result-object v0
+    invoke-virtual {p0}, Landroid/app/Activity;->getPackageName()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v0}, Lorg/json/JSONArray;->length()I
+    move-result v2
+    const/4 v3, 0x0
+    :next
+    if-ge v3, v2, :allow
+    invoke-virtual {v0, v3}, Lorg/json/JSONArray;->optString(I)Ljava/lang/String;
+    move-result-object v4
+    invoke-virtual {v1, v4}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v4
+    if-nez v4, :blocked
+    add-int/lit8 v3, v3, 0x1
+    goto :next
+    :try_end_policy
+    .catch Ljava/lang/Exception; {:try_start_policy .. :try_end_policy} :unavailable
+    :unavailable
+    move-exception v0
+    :blocked
+    const/4 v0, 0x1
+    return v0
+    :allow
+    const/4 v0, 0x0
+    return v0
+.end method
+'''
+WRAPPER = LEGACY_WRAPPER.replace('    :try_start_taplus', f'''    invoke-static {{p0}}, {BLOCKED}
+    move-result v0
+    if-nez v0, :taplus_fallback
+    :try_start_taplus''')
 
 
 # The receiver runs on the proxy's AES handler. The same registration also acts as a
@@ -303,16 +352,22 @@ def normalize_labels(method):
     return [line.strip() for line in method.splitlines() if line.strip()]
 
 
-def check_installed(path):
+def check_installed(path, migrate=False):
     text = path.read_text()
     lines = text.splitlines()
     _, _, wrapper = text.partition(HEADER)
     wrapper, end, _ = wrapper.partition('.end method')
+    body = HEADER + wrapper + end
+    legacy = migrate and normalize_labels(body) == normalize_labels(LEGACY_WRAPPER)
     if (lines.count(HEADER) != 1 or not end
-            or normalize_labels(HEADER + wrapper + end) != normalize_labels(WRAPPER)
+            or (not legacy and normalize_labels(body) != normalize_labels(WRAPPER))
             or not any(header in lines for header in (NATIVE_HEADER, NATIVE_HEADER.replace('static ', 'static whitelist ')))
             or not any(field in lines for field in (CLIENT_FIELD, CLIENT_FIELD.replace('volatile ', 'volatile whitelist ')))):
         raise ValueError('Installed framework factory does not match the module wrapper')
+    if legacy:
+        path.write_text(replace_once(text, body, WRAPPER.strip()) + BLACKLIST_METHOD)
+    elif ' taplusBlocked(Landroid/app/Activity;)Z' not in text:
+        raise ValueError('Missing AES blacklist check')
     print('已核对现有框架的客户端加载入口和原生 AES 回退')
 
 
@@ -359,10 +414,23 @@ def patch_ball(directory, check_only=False):
         else:
             updated = replace_once(body, '    return-void', call + '\n    return-void')
             proxy = proxy[:match.start()] + updated + proxy[match.end():]
+    if check_only and BLOCKED not in proxy:
+        raise ValueError('Missing blacklist check before receiver registration')
     if not check_only:
         if not installed:
-            proxy_path.write_text(proxy + BALL_PROXY)
+            proxy += BALL_PROXY
             handler_path.write_text(handler + BALL_HANDLER)
+        if BLOCKED not in proxy:
+            # Use the existing null-activity exit, including baksmali-renamed labels on upgrades.
+            anchor = '    new-instance v1, Lmiui/contentcatcher/TaplusBallReceiver;'
+            branch = re.search(r'if-eqz v0, (:\w+)\s+\Z', proxy.partition(anchor)[0])
+            if not branch:
+                raise ValueError('Missing AES receiver exit')
+            proxy = replace_once(proxy, anchor, f'''    invoke-static {{v0}}, {BLOCKED}
+    move-result v1
+    if-nez v1, {branch[1]}
+''' + anchor)
+        proxy_path.write_text(proxy)
         receiver_path.write_text(BALL_RECEIVER)
 
 
@@ -373,20 +441,28 @@ def patch(path):
     text = replace_once(text, HEADER, NATIVE_HEADER)
     text = replace_once(text, '# static fields\n', f'# static fields\n{CLIENT_FIELD}\n')
     patch_ball(path.parent)
-    path.write_text(text + WRAPPER)
+    path.write_text(text + WRAPPER + BLACKLIST_METHOD)
 
 
-if __name__ == '__main__':
+def main():
     path = pathlib.Path(sys.argv[1])
     if sys.argv[2:] == ['--migrate-installed']:
         text = path.read_text()
         old = 'const-string v1, "/system/etc/taplus/client.jar"'
         if old in text:
             path.write_text(replace_once(text, old, 'const-string v1, "/dev/taplus/client.jar"'))
-        check_installed(path)
+        check_installed(path, migrate=True)
         patch_ball(path.parent)
     elif sys.argv[2:] == ['--check-installed']:
         check_installed(path)
         patch_ball(path.parent, check_only=True)
     else:
         patch(path)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, FileNotFoundError) as error:
+        print('Unsupported MIUI framework: ' + str(error), file=sys.stderr)
+        raise SystemExit(20)

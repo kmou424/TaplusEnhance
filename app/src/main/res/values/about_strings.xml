@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="about_open_source_licenses">开放源代码许可</string>
+    <string name="about_update_available">发现新版本 %1$s</string>
+    <string name="about_license_hyper_music_cover">UI 参考</string>
+    <string name="about_license_hyper_halo">长按拖拽、侧栏、二级胶囊与智能操作</string>
+    <string name="about_license_hyper_portal">内容抓取设计与实现参考</string>
+    <string name="about_license_miuix">HyperOS 风格界面、流光背景与玻璃效果</string>
+    <string name="about_license_androidx">Jetpack Compose 界面、生命周期与 Android 基础组件</string>
+    <string name="about_license_media3">实况照片与视频播放</string>
+    <string name="about_license_kotlin">Kotlin 标准库</string>
+    <string name="about_license_coroutines">异步任务与界面协程</string>
+    <string name="about_license_libxposed">现代 Xposed 模块 API</string>
+    <string name="about_license_zxing">长按拖拽时识别图片中的二维码</string>
+    <string name="about_license_lottie">矢量动画解析、播放与导出</string>
+    <string name="about_license_animation">APNG 与动态 WebP 解码播放</string>
+    <string name="about_license_avif">AVIF 图片与动画解码</string>
+    <string name="about_license_jxl">JPEG XL 图片与动画解码</string>
+    <string name="about_license_ncnn">端侧文字识别推理引擎</string>
+    <string name="about_license_paddleocr">PP-OCRv5 文字识别模型</string>
+</resources>

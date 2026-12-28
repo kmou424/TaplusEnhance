@@ -85,7 +85,7 @@ final class AnimatedViewRecorder {
     }
 
     static byte[] encodeFrames(int[][] frames, long[] times, int width, int height) {
-        return encode(frames, times, frames.length, width, height, "apng");
+        return encode(frames, times, frames.length, width, height, "gif");
     }
 
     private static byte[] encode(int[][] frames, long[] times, int count, int width, int height, String format) {
@@ -105,7 +105,7 @@ final class AnimatedViewRecorder {
             }
             if (keptCount < 2) return null;
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            FrameEncoder encoder = FrameEncoder.create(format, out, width, height, keptCount);
+            FrameEncoder encoder = FrameEncoder.create(out, width, height);
             long sampleStep = Math.max(20, (times[count - 1] - times[0]) / (count - 1));
             Log.i(TAG, "animation distinct frames=" + keptCount + " sampled=" + count);
             for (int position = 0; position < keptCount; position++) {
@@ -115,6 +115,7 @@ final class AnimatedViewRecorder {
                 bitmap.setPixels(frame, 0, width, 0, 0, width, height);
                 encoder.add(bitmap, (int) (next - times[index]));
             }
+            encoder.finish();
             return out.toByteArray();
         } catch (Exception e) {
             Log.w(TAG, format + " encoding failed", e);

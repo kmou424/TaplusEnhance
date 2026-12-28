@@ -1,5 +1,7 @@
 package com.taplus.enhance.hooks
 
+import com.taplus.enhance.reflect.*
+
 import android.app.Activity
 import android.content.Context
 import android.content.Intent

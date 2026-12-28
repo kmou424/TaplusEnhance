@@ -1,5 +1,7 @@
 package com.taplus.enhance.hooks
 
+import com.taplus.enhance.reflect.*
+
 import android.graphics.Bitmap
 import android.view.ViewGroup
 import java.lang.reflect.Method
@@ -7,9 +9,11 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
 import com.taplus.enhance.config.Config
+import com.taplus.enhance.model.GifFrames
+import com.taplus.enhance.model.GuideAnimation
 import com.taplus.inject.GuideAsset
 import com.taplus.enhance.util.L
-import com.taplus.enhance.xposed.Runtime
+import com.taplus.enhance.runtime.Runtime
 import io.github.libxposed.api.XposedInterface
 import java.lang.ref.WeakReference
 import java.util.UUID
@@ -30,21 +34,6 @@ internal object ViewGifCapture {
     private val resampling = ThreadLocal<Boolean>()
     private val fetchers = mutableSetOf<Class<*>>()
     @Volatile private var latest: Capture? = null
-
-    data class Frames(val width: Int, val height: Int, val pixels: List<IntArray>, val delays: List<Int>)
-
-    class GuideAnimation(private val viewType: Class<*>, val composition: Any, val assetName: String?) {
-        fun createView(context: android.content.Context): android.widget.ImageView {
-            val view = viewType.getConstructor(android.content.Context::class.java, android.util.AttributeSet::class.java)
-                .newInstance(context, null) as android.widget.ImageView
-            view.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-            view.contentDescription = "首页动图"
-            viewType.getMethod("setComposition", composition.javaClass).invoke(view, composition)
-            viewType.getMethod("setRepeatCount", Integer.TYPE).invoke(view, -1)
-            view.callNoArgs("playAnimation")
-            return view
-        }
-    }
 
     private fun guideAnimation(view: View): GuideAnimation? {
         if (!view.isShown) return null
@@ -140,7 +129,7 @@ internal object ViewGifCapture {
 
     fun guide(id: String): GuideAnimation? = latest?.takeIf { it.id == id }?.guide
 
-    fun await(id: String): Frames? {
+    fun await(id: String): GifFrames? {
         val capture = latest?.takeIf { it.id == id } ?: return null
         if (!capture.done.await(SAMPLE_WINDOW_MS + 600, TimeUnit.MILLISECONDS)) return null
         return capture.result
@@ -149,7 +138,7 @@ internal object ViewGifCapture {
     private class Capture(private val candidate: Candidate) : Runnable {
         val id: String = UUID.randomUUID().toString()
         val done = CountDownLatch(1)
-        var result: Frames? = null
+        var result: GifFrames? = null
             private set
         @Volatile var guide: GuideAnimation? = null
             private set
@@ -211,7 +200,7 @@ internal object ViewGifCapture {
             if (pixels.size >= 2) {
                 val delays = times.zipWithNext { a, b -> (b - a).toInt() } +
                     (SystemClock.uptimeMillis() - times.last()).toInt().coerceAtLeast(100)
-                result = Frames(width, height, pixels.toList(), delays)
+                result = GifFrames(width, height, pixels.toList(), delays)
             }
             done.countDown()
         }

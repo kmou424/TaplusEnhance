@@ -23,6 +23,10 @@ import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.ui.layout.boundsInWindow
+import top.yukonga.miuix.kmp.glass.GlassDropdownPopup
+import top.yukonga.miuix.kmp.glass.GlassPopupItem
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -98,19 +102,24 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.basic.Close
-import top.yukonga.miuix.kmp.icon.basic.ArrowRight
-import top.yukonga.miuix.kmp.icon.extended.Copy
-import top.yukonga.miuix.kmp.icon.extended.Download
-import top.yukonga.miuix.kmp.icon.extended.Image
-import top.yukonga.miuix.kmp.icon.extended.Notes
-import top.yukonga.miuix.kmp.icon.extended.Refresh
-import top.yukonga.miuix.kmp.icon.extended.Scan
-import top.yukonga.miuix.kmp.icon.extended.Search
-import top.yukonga.miuix.kmp.icon.extended.SelectAll
-import top.yukonga.miuix.kmp.icon.extended.Share
-import top.yukonga.miuix.kmp.icon.extended.Translate
-import com.taplus.enhance.ui.PortalTheme
+import top.yukonga.miuix.kmp.icon.symbol.ChevronForward
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Copy
+import top.yukonga.miuix.kmp.icon.symbol.Download
+import top.yukonga.miuix.kmp.icon.symbol.Image
+import top.yukonga.miuix.kmp.icon.symbol.Notes
+import top.yukonga.miuix.kmp.icon.symbol.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.Scan
+import top.yukonga.miuix.kmp.icon.symbol.Search
+import top.yukonga.miuix.kmp.icon.symbol.SelectAll
+import top.yukonga.miuix.kmp.icon.symbol.Share
+import top.yukonga.miuix.kmp.icon.symbol.Translate
+import top.yukonga.miuix.kmp.symbol.toImageVector
+import com.taplus.enhance.compose.PortalTheme
+import com.taplus.enhance.model.AnimatedPreview
+import com.taplus.enhance.model.GuideAnimation
+import com.taplus.enhance.model.LayoutNode
+import com.taplus.enhance.model.MediaCapture
 import com.taplus.enhance.text.TextSegmenter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.max
@@ -158,7 +167,8 @@ class SheetModel {
     internal var layoutImage by mutableStateOf<MediaCapture?>(null)
     private val source: MediaCapture? get() = if (layoutMode) layoutImage else media
     internal val imagePageMedia: MediaCapture? get() = source?.motionPhotoImage ?: source?.takeIf { it.stillImage }
-    internal val motionMedia: MediaCapture? get() = source?.takeIf { it.video || it.animated }
+    internal val livePhotoMedia: MediaCapture? get() = source?.takeIf { it.video && it.motionPhotoImage != null }
+    internal val motionMedia: MediaCapture? get() = source?.takeIf { (it.video || it.animated) && it.motionPhotoImage == null }
     // 动图的静态画面只用于预览，原件仍由动图页导出。
     internal val imagePreviewMedia: MediaCapture? get() = imagePageMedia ?: motionMedia?.takeIf {
         !it.video && (it.mime.startsWith("image/") || it.vector || (it.wxgf && it.previewGif != null))
@@ -169,8 +179,8 @@ class SheetModel {
 
     /** true 时卡片向下滑出；滑完 PopupHook 才真正移除视图 */
     var closing by mutableStateOf(false)
-    internal var animatedImage by mutableStateOf<com.taplus.enhance.hooks.AnimatedImageExport.Preview?>(null)
-    internal var guideAnimation by mutableStateOf<com.taplus.enhance.hooks.ViewGifCapture.GuideAnimation?>(null)
+    internal var animatedImage by mutableStateOf<AnimatedPreview?>(null)
+    internal var guideAnimation by mutableStateOf<GuideAnimation?>(null)
     var bitmap by mutableStateOf<ImageBitmap?>(null)
     var text by mutableStateOf<String?>(null)
 
@@ -266,6 +276,7 @@ internal fun RecognitionSheet(
     model: SheetModel,
     floating: Boolean,
     onLayoutFrames: (List<LayoutNode>, LayoutNode?, Int) -> Unit,
+    onLayoutMenu: (LayoutNode, Rect) -> Unit,
     onAction: (String) -> Unit,
 ) {
     PortalTheme {
@@ -276,14 +287,14 @@ internal fun RecognitionSheet(
         }
         var manuallySwitched by remember(model, opensOnImage, layoutFocus) { mutableStateOf(false) }
         val media = model.media
+        val livePhoto = model.livePhotoMedia
         val motion = model.motionMedia
         val video = motion?.video == true
-        val hasMotion = motion != null || model.motionPending ||
-            (!model.layoutMode && (model.animatedImage != null || model.guideAnimation != null))
+        val hasMotion = livePhoto == null && (motion != null || model.motionPending ||
+            (!model.layoutMode && (model.animatedImage != null || model.guideAnimation != null)))
         val layoutNodes = model.layoutNodes
         val hasLayout = layoutNodes.isNotEmpty()
-        // 实况照片有独立主图，布局捕获时也保留图片页。
-        val layoutVideo = model.layoutMode && video && motion?.motionPhotoImage == null
+        val layoutVideo = model.layoutMode && video
         val selectedTab = when {
             tab == 1 && layoutVideo -> 2
             tab == 2 && !hasMotion -> 1
@@ -302,10 +313,11 @@ internal fun RecognitionSheet(
         }
         val navItems = tabs.map { id ->
             when (id) {
-                0 -> GlassNavigationItem(MiuixIcons.Regular.Notes, "文字识别")
-                1 -> GlassNavigationItem(MiuixIcons.Regular.Image, "图片识别")
-                2 -> GlassNavigationItem(VideoIcon, if (video && motion?.motionPhotoImage == null) "视频" else "动图")
-                else -> GlassNavigationItem(MiuixIcons.Regular.Notes, "全局控件")
+                0 -> GlassNavigationItem(MiuixIcons.Symbol.Notes.toImageVector(), "文字识别")
+                1 -> GlassNavigationItem(if (livePhoto != null) LivePhotoIcon else MiuixIcons.Symbol.Image.toImageVector(),
+                    if (livePhoto != null) "实况照片" else "图片识别")
+                2 -> GlassNavigationItem(VideoIcon, if (video) "视频" else "动图")
+                else -> GlassNavigationItem(MiuixIcons.Symbol.Notes.toImageVector(), "全局控件")
             }
         }
 
@@ -334,9 +346,9 @@ internal fun RecognitionSheet(
                     ) { page ->
                         when (page) {
                             0 -> TextPage(model, onAction)
-                            1 -> ImagePage(model)
+                            1 -> if (livePhoto != null) LivePhotoPage(model, livePhoto, selectedTab == 1 && !model.closing) else ImagePage(model)
                             2 -> MotionPage(model)
-                            else -> LayoutPage(model, onAction)
+                            else -> LayoutPage(model, onAction, onLayoutMenu)
                         }
                     }
                 }
@@ -348,7 +360,7 @@ internal fun RecognitionSheet(
                 if (!model.layoutMode && media != null && !media.stillImage && !media.animated && !media.video && selectedTab != 2) {
                     Box(Modifier.align(Alignment.BottomCenter).zIndex(10f)
                         .padding(start = 20.dp, end = 20.dp, bottom = 74.dp)) {
-                        PillButton(MiuixIcons.Regular.Download, "分享文件", primary = true) {
+                        PillButton(MiuixIcons.Symbol.Download.toImageVector(), "分享文件", primary = true) {
                             onAction("shareFile")
                         }
                     }
@@ -399,23 +411,23 @@ private fun ActionBar(tab: Int, model: SheetModel, backdrop: Backdrop, modifier:
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (tab == 0) {
-            OpButton(MiuixIcons.Regular.Search, "搜索", Modifier.weight(1f), compact = true) { onAction("search") }
-            OpButton(MiuixIcons.Regular.Copy, "复制", Modifier.weight(1f), compact = true) { onAction("copy") }
-            OpButton(MiuixIcons.Regular.Translate, "翻译", Modifier.weight(1f), compact = true) { onAction("translate") }
-            OpButton(MiuixIcons.Regular.Share, "分享", Modifier.weight(1f), compact = true) { onAction("share") }
+            OpButton(MiuixIcons.Symbol.Search.toImageVector(), "搜索", Modifier.weight(1f), compact = true) { onAction("search") }
+            OpButton(MiuixIcons.Symbol.Copy.toImageVector(), "复制", Modifier.weight(1f), compact = true) { onAction("copy") }
+            OpButton(MiuixIcons.Symbol.Translate.toImageVector(), "翻译", Modifier.weight(1f), compact = true) { onAction("translate") }
+            OpButton(MiuixIcons.Symbol.Share.toImageVector(), "分享", Modifier.weight(1f), compact = true) { onAction("share") }
             SelectAllIconButton(model.allSelected()) { onAction("selectAll") }
         } else if (tab == 2) {
             val ready = model.motionMedia != null || (!model.layoutMode &&
                 (model.animatedImage != null || model.guideAnimation != null))
-            OpButton(MiuixIcons.Regular.Copy, "复制", enabled = ready) { onAction("copyMedia") }
-            OpButton(MiuixIcons.Regular.Share, "分享", enabled = ready) { onAction("shareMedia") }
-            OpButton(MiuixIcons.Regular.Download, "保存", enabled = ready) { onAction("saveMedia") }
+            OpButton(MiuixIcons.Symbol.Copy.toImageVector(), "复制", enabled = ready) { onAction("copyMedia") }
+            OpButton(MiuixIcons.Symbol.Share.toImageVector(), "分享", enabled = ready) { onAction("shareMedia") }
+            OpButton(MiuixIcons.Symbol.Download.toImageVector(), "保存", enabled = ready) { onAction("saveMedia") }
         } else if (tab == 1) {
-            OpButton(MiuixIcons.Regular.Scan, "扫码") { onAction("scan") }
-            OpButton(MiuixIcons.Regular.Image, "识物") { onAction("object") }
-            OpButton(MiuixIcons.Regular.Copy, "复制") { onAction("copyImage") }
-            OpButton(MiuixIcons.Regular.Share, "分享") { onAction("shareImage") }
-            OpButton(MiuixIcons.Regular.Download, "保存") { onAction("save") }
+            OpButton(MiuixIcons.Symbol.Scan.toImageVector(), "扫码") { onAction("scan") }
+            OpButton(MiuixIcons.Symbol.Image.toImageVector(), "识物") { onAction("object") }
+            OpButton(MiuixIcons.Symbol.Copy.toImageVector(), "复制") { onAction("copyImage") }
+            OpButton(MiuixIcons.Symbol.Share.toImageVector(), "分享") { onAction("shareImage") }
+            OpButton(MiuixIcons.Symbol.Download.toImageVector(), "保存") { onAction("save") }
         }
     }
 }
@@ -474,7 +486,7 @@ private fun TextPage(model: SheetModel, onAction: (String) -> Unit) {
                         Text("未识别到文字", style = texts.body2, color = colors.onSurfaceVariantSummary)
                         if (model.canRetry) {
                             Spacer(Modifier.height(14.dp))
-                            PillButton(MiuixIcons.Regular.Refresh, "重新识别", primary = true) { onAction("retry") }
+                            PillButton(MiuixIcons.Symbol.Refresh.toImageVector(), "重新识别", primary = true) { onAction("retry") }
                         }
                     }
                 }
@@ -540,6 +552,16 @@ private fun ImagePage(model: SheetModel) {
 }
 
 @Composable
+private fun LivePhotoPage(model: SheetModel, media: MediaCapture, active: Boolean) {
+    Box(Modifier.fillMaxSize().padding(start = 24.dp, end = 24.dp, top = 62.dp, bottom = 84.dp),
+        contentAlignment = Alignment.Center) {
+        key(media.uri, media.motionPhotoImage?.uri) {
+            LivePhotoPreview(media, Modifier.fillMaxSize(), model.bitmap, active)
+        }
+    }
+}
+
+@Composable
 private fun MotionPage(model: SheetModel) {
     val original = model.motionMedia
     val guide = model.guideAnimation.takeUnless { model.layoutMode }
@@ -565,6 +587,29 @@ private fun MotionPage(model: SheetModel) {
         }
     }
 }
+
+internal val LivePhotoIcon = ImageVector.Builder("LivePhoto", 24.dp, 24.dp, 24f, 24f).apply {
+    path(fill = null, stroke = SolidColor(Color.Black), strokeLineWidth = 1.6f,
+        strokeLineCap = androidx.compose.ui.graphics.StrokeCap.Round) {
+        moveTo(18.5f, 12f)
+        arcTo(6.5f, 6.5f, 0f, true, true, 5.5f, 12f)
+        arcTo(6.5f, 6.5f, 0f, true, true, 18.5f, 12f)
+        close()
+        for (index in 0 until 12) {
+            val from = Math.toRadians((index * 30.0) - 90.0)
+            val to = from + Math.toRadians(12.0)
+            moveTo(12f + 9.7f * kotlin.math.cos(from).toFloat(), 12f + 9.7f * kotlin.math.sin(from).toFloat())
+            arcTo(9.7f, 9.7f, 0f, false, true,
+                12f + 9.7f * kotlin.math.cos(to).toFloat(), 12f + 9.7f * kotlin.math.sin(to).toFloat())
+        }
+    }
+    path(fill = SolidColor(Color.Black)) {
+        moveTo(15.2f, 12f)
+        arcTo(3.2f, 3.2f, 0f, true, true, 8.8f, 12f)
+        arcTo(3.2f, 3.2f, 0f, true, true, 15.2f, 12f)
+        close()
+    }
+}.build()
 
 private val VideoIcon = ImageVector.Builder("Video", 24.dp, 24.dp, 24f, 24f).apply {
     path(fill = SolidColor(Color.Black), pathFillType = PathFillType.EvenOdd) {
@@ -676,7 +721,7 @@ internal fun SelectAllIconButton(allSelected: Boolean, onClick: () -> Unit) {
         minWidth = 44.dp, minHeight = 44.dp, cornerRadius = 22.dp,
     ) {
         Icon(
-            MiuixIcons.Regular.SelectAll,
+            MiuixIcons.Symbol.SelectAll.toImageVector(),
             contentDescription = if (allSelected) "取消全选" else "全选",
             tint = if (allSelected) colors.primary else colors.onSurfaceVariantActions,
             modifier = Modifier.size(22.dp),
@@ -695,10 +740,10 @@ internal fun SheetControls(
             animationSpec = tween(240), label = "sheet-arrow")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             SheetControlButton(
-                MiuixIcons.Basic.ArrowRight, if (collapsed) "展开大卡片" else "收起大卡片",
+                MiuixIcons.Symbol.ChevronForward.toImageVector(), if (collapsed) "展开大卡片" else "收起大卡片",
                 Modifier.rotate(rotation), onToggle,
             )
-            SheetControlButton(MiuixIcons.Basic.Close, "关闭", Modifier, onClose)
+            SheetControlButton(MiuixIcons.Symbol.Close1.toImageVector(), "关闭", Modifier, onClose)
         }
     }
 }
@@ -781,7 +826,7 @@ private fun Modifier.os4Capsule(backdrop: Backdrop): Modifier {
 
 /** 全局控件：所有已捕获的节点始终可选。 */
 @Composable
-private fun LayoutPage(model: SheetModel, onAction: (String) -> Unit) {
+private fun LayoutPage(model: SheetModel, onAction: (String) -> Unit, onMenu: (LayoutNode, Rect) -> Unit) {
     val nodes = model.layoutNodes
     val selected = nodes.getOrNull(model.layoutSelected)
     val children = remember(nodes) {
@@ -812,7 +857,9 @@ private fun LayoutPage(model: SheetModel, onAction: (String) -> Unit) {
     }
     LaunchedEffect(selected?.path, ordered) {
         val index = ordered.indexOfFirst { it.first == model.layoutSelected }
-        if (index >= 0) listState.scrollToItem(index + 1)
+        if (index >= 0 && listState.layoutInfo.visibleItemsInfo.none { it.index == index + 1 }) {
+            listState.scrollToItem(index + 1)
+        }
     }
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 12.dp), state = listState,
@@ -828,14 +875,13 @@ private fun LayoutPage(model: SheetModel, onAction: (String) -> Unit) {
                 if (hasChildren) {
                     Box(Modifier.size(32.dp).clickable { collapsed[node.path] = collapsed[node.path] != true },
                         contentAlignment = Alignment.Center) {
-                        Icon(MiuixIcons.Basic.ArrowRight, contentDescription = if (collapsed[node.path] == true) "展开" else "折叠",
+                        Icon(MiuixIcons.Symbol.ChevronForward.toImageVector(), contentDescription = if (collapsed[node.path] == true) "展开" else "折叠",
                             modifier = Modifier.size(16.dp).rotate(if (collapsed[node.path] == true) 0f else 90f))
                     }
                 } else Spacer(Modifier.width(32.dp))
                 Box(Modifier.weight(1f)) {
-                    LayoutRow(node, onClick = if (index == model.layoutSelected) null else {
-                        { onAction("layoutNode:$index") }
-                    })
+                    LayoutRow(node, index == model.layoutSelected,
+                        onClick = { onAction("layoutNode:$index") }, onLongClick = { onMenu(node, it) })
                 }
             }
         }
@@ -849,26 +895,52 @@ private fun LayoutSection(title: String) {
 }
 
 @Composable
-private fun LayoutRow(node: LayoutNode, onClick: (() -> Unit)? = null) {
+private fun LayoutRow(node: LayoutNode, selected: Boolean, onClick: () -> Unit, onLongClick: (Rect) -> Unit) {
+    var bounds by remember { mutableStateOf(Rect.Zero) }
     val colors = MiuixTheme.colorScheme
     val texts = MiuixTheme.textStyles
     val type = node.type.substringAfterLast('.')
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-            .background(if (onClick == null) colors.surfaceContainerHigh else Color.Transparent)
-            .then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick))
+            .background(if (selected) colors.surfaceContainerHigh else Color.Transparent)
+            .onGloballyPositioned { bounds = it.boundsInWindow() }
+            .combinedClickable(onClick = { if (!selected) onClick() }, onLongClick = { onLongClick(bounds) })
             .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
             Text(if (node.hasText) node.text else type, style = texts.body2,
-                color = if (onClick == null) colors.primary else colors.onSurface,
+                color = if (selected) colors.primary else colors.onSurface,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             val size = "${node.right - node.left} × ${node.bottom - node.top}"
             Text(if (node.hasText) "$type · $size" else size, style = texts.footnote1,
                 color = colors.onSurfaceVariantSummary)
         }
-        if (onClick != null) Icon(MiuixIcons.Basic.ArrowRight, contentDescription = null,
+        if (!selected) Icon(MiuixIcons.Symbol.ChevronForward.toImageVector(), contentDescription = null,
             modifier = Modifier.size(16.dp), tint = colors.onSurfaceVariantSummary)
+    }
+}
+
+@Composable
+internal fun LayoutMenu(node: LayoutNode, bounds: Rect, show: Boolean, backdrop: Backdrop, dismiss: () -> Unit) {
+    PortalTheme {
+        fun runAction(action: String) {
+            dismiss()
+            val model = SheetBus.model
+            if (!model.closing && model.layoutMode && model.layoutNodes.getOrNull(model.layoutSelected) == node) {
+                SheetBus.onUiAction(action)
+            }
+        }
+        Box(Modifier.fillMaxSize()) {
+            GlassDropdownPopup(show = show, onDismissRequest = dismiss, anchorBounds = bounds, backdrop = backdrop) {
+                if (node.hasText && node.text.isNotBlank()) {
+                    GlassPopupItem(text = "复制文字", onClick = { runAction("copyLayoutText") })
+                    GlassPopupItem(text = "分享文字", onClick = { runAction("shareLayoutText") })
+                }
+                GlassPopupItem(text = "复制图片", onClick = { runAction("copyImage") })
+                GlassPopupItem(text = "保存图片", onClick = { runAction("save") })
+                GlassPopupItem(text = "分享图片", onClick = { runAction("shareImage") })
+            }
+        }
     }
 }

@@ -30,7 +30,12 @@ def main():
     elif len(methods) == len(EXPECTED) and set(methods) == EXPECTED:
         print('IInterceptor ABI matches audited framework')
     else:
-        sys.exit('IInterceptor ABI mismatch; build stopped: ' + repr(methods))
+        print('IInterceptor ABI mismatch; unsupported framework: ' + repr(methods), file=sys.stderr)
+        raise SystemExit(20)
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except FileNotFoundError as error:
+        print('Missing IInterceptor interface: ' + str(error), file=sys.stderr)
+        raise SystemExit(20)

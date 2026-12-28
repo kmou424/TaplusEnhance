@@ -67,6 +67,7 @@ import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.animation.DecelerateInterpolator;
 import android.webkit.ValueCallback;
 import android.webkit.WebView;
@@ -2385,11 +2386,11 @@ public final class Bridge {
     }
 
     /**
-     * Read text at the saved long-press point from app-local Compose semantics or
+     * Read content at the saved long-press point from app-local Compose semantics or
      * an already exposed Flutter accessibility provider. This runs in the source
      * app process and does not enable an AccessibilityService.
      */
-    public static Bundle extractSemanticTextAtPoint(Activity activity, View view, float rawX, float rawY) {
+    public static Bundle extractSemanticContentAtPoint(Activity activity, View view, float rawX, float rawY) {
         try {
             if (activity == null || view == null || Float.isNaN(rawX) || Float.isNaN(rawY)
                     || Float.isInfinite(rawX) || Float.isInfinite(rawY)
@@ -2408,15 +2409,37 @@ public final class Bridge {
             if (compose == null) compose = findComposeViewAt(view, rawX, rawY);
             if (compose == null) compose = findComposeViewAt(decor, rawX, rawY);
             if (compose != null) {
+                Bundle hit = composeContentAtPoint(compose, rawX, rawY);
+                if (hit != null) return hit;
                 Bundle text = extractHybridComposeContent(compose, rawX, rawY, true, false);
                 if (!hasSemanticText(text)) text = extractCompose(compose, rawX, rawY, true, false);
-                if (hasSemanticText(text)) return semanticTextResult(text.getString("viewContent"), rawX, rawY);
+                if (hasSemanticText(text)) {
+                    if (text.containsKey("taplus_compose_rect")) {
+                        text.putString("coordinate", ((int) rawX) + "-" + ((int) rawY));
+                        return text;
+                    }
+                    return semanticTextResult(text.getString("viewContent"), rawX, rawY);
+                }
             }
 
             View flutter = findFlutterAncestor(view);
             if (flutter == null) flutter = findFlutterViewAt(view, rawX, rawY);
             if (flutter == null) flutter = findFlutterViewAt(decor, rawX, rawY);
             if (flutter != null) {
+                ComposeText hit = null;
+                for (ComposeText node : flutterTexts(flutter)) {
+                    if (!node.bounds.contains((int) rawX, (int) rawY)) continue;
+                    if (hit == null || (long) node.bounds.width() * node.bounds.height()
+                            < (long) hit.bounds.width() * hit.bounds.height()) hit = node;
+                }
+                if (hit != null) {
+                    Bundle result = semanticTextResult(hit.text, rawX, rawY);
+                    if (result != null) {
+                        result.putString("taplus_flutter_node", hit.key);
+                        result.putParcelable("taplus_flutter_rect", hit.bounds);
+                        return result;
+                    }
+                }
                 String text = accessibilityText(flutter, new PointF(rawX, rawY));
                 if (isMeaningfulUserText(text)) return semanticTextResult(text, rawX, rawY);
             }
@@ -2424,6 +2447,40 @@ public final class Bridge {
             // Keep the stock AES fetch path alive if a host runtime changes its semantics API.
         }
         return null;
+    }
+
+    private static Bundle composeContentAtPoint(View host, float rawX, float rawY) {
+        host = resolveAndroidComposeView(host);
+        if (host == null) return null;
+        List<ComposeImage> images = new ArrayList<>();
+        List<ComposeText> texts = new ArrayList<>();
+        selectedComposeNodes(host, texts, images, new PointF(rawX, rawY));
+        ComposeImage selected = null;
+        for (ComposeImage image : images) {
+            if (image.bounds.contains((int) rawX, (int) rawY)
+                    && (selected == null || (long) image.bounds.width() * image.bounds.height()
+                    < (long) selected.bounds.width() * selected.bounds.height())) selected = image;
+        }
+        ComposeText selectedText = null;
+        for (ComposeText text : texts) {
+            if (text.bounds.contains((int) rawX, (int) rawY)
+                    && (selectedText == null || (long) text.bounds.width() * text.bounds.height()
+                    < (long) selectedText.bounds.width() * selectedText.bounds.height())) selectedText = text;
+        }
+        // A caption over a cover is a distinct, smaller target.
+        if (selected != null && (selectedText == null || (long) selected.bounds.width() * selected.bounds.height()
+                <= (long) selectedText.bounds.width() * selectedText.bounds.height())) {
+            Bundle image = new Bundle();
+            image.putInt("catchType", 2);
+            image.putString("imgUrl", selected.source.toString());
+            image.putParcelable("taplus_compose_rect", selected.bounds);
+            image.putString("coordinate", ((int) rawX) + "-" + ((int) rawY));
+            return image;
+        }
+        if (selectedText == null) return null;
+        Bundle result = semanticTextResult(selectedText.text, rawX, rawY);
+        if (result != null) result.putParcelable("taplus_compose_rect", selectedText.bounds);
+        return result;
     }
 
     private static boolean hasSemanticText(Bundle bundle) {
@@ -2448,10 +2505,71 @@ public final class Bridge {
         return null;
     }
 
+    // FlutterView may be renamed by R8. Its virtual node provider still belongs to the engine.
+    private static AccessibilityNodeProvider flutterProvider(View view) {
+        if (!(view instanceof android.widget.FrameLayout)) return null;
+        try {
+            AccessibilityNodeProvider provider = view.getAccessibilityNodeProvider();
+            if (provider != null && provider.getClass().getName().startsWith("io.flutter.view.")) return provider;
+        } catch (RuntimeException | LinkageError ignored) { }
+        return null;
+    }
+
+    public static boolean isFlutterHost(View view) {
+        return flutterProvider(view) != null;
+    }
+
+    // Local AccessibilityNodeInfo.getChild() needs a remote connection. Use the engine's
+    // live node IDs, not sequential guesses: IDs survive scrolling and can be sparse.
+    public static List<ComposeText> flutterTexts(View view) {
+        AccessibilityNodeProvider provider = flutterProvider(view);
+        if (provider == null || !view.isShown()) return java.util.Collections.emptyList();
+        List<ComposeText> out = new ArrayList<>();
+        Rect visible = new Rect();
+        if (!view.getLocalVisibleRect(visible)) return out;
+        int[] origin = new int[2];
+        view.getLocationOnScreen(origin);
+        visible.offset(origin[0], origin[1]);
+        try {
+            for (Field field : provider.getClass().getDeclaredFields()) {
+                if (!Map.class.isAssignableFrom(field.getType()) || java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+                field.setAccessible(true);
+                Map<?, ?> nodes = (Map<?, ?>) field.get(provider);
+                // The separate custom-actions map has no geometry on its values.
+                Object root = nodes == null ? null : nodes.get(0);
+                if (root == null) continue;
+                boolean geometry = false;
+                for (Field member : root.getClass().getDeclaredFields())
+                    if (member.getType() == Rect.class) { geometry = true; break; }
+                if (!geometry) continue;
+                int budget = 512;
+                for (Object key : nodes.keySet()) {
+                    if (--budget < 0) break;
+                    if (!(key instanceof Integer) || (Integer) key < 0) continue;
+                    AccessibilityNodeInfo info = provider.createAccessibilityNodeInfo((Integer) key);
+                    if (info == null) continue;
+                    try {
+                        if (!info.isVisibleToUser() || isSensitiveAccessibilityNode(info)) continue;
+                        Rect bounds = new Rect();
+                        info.getBoundsInScreen(bounds);
+                        if (!bounds.intersect(visible)) continue;
+                        CharSequence text = info.getText();
+                        if (!isMeaningfulUserText(text)) text = info.getContentDescription();
+                        if (isMeaningfulUserText(text)) out.add(new ComposeText("f." + key, bounds, text.toString()));
+                    } finally { info.recycle(); }
+                }
+                break;
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            // An incompatible engine must not interrupt the native capture.
+        }
+        return out;
+    }
+
     private static boolean isFlutterView(View view) {
         if (view == null) return false;
         String name = view.getClass().getName();
-        return name.equals("io.flutter.embedding.android.FlutterView")
+        return isFlutterHost(view) || name.equals("io.flutter.embedding.android.FlutterView")
                 || (name.startsWith("io.flutter.embedding.android.") && name.endsWith("FlutterView"));
     }
 
@@ -2701,26 +2819,29 @@ public final class Bridge {
                     field.setAccessible(true);
                     Object info = field.get(view);
                     if (info == null) continue;
-                    // These methods are the stored path and the decoded-cache path in this WeChat build.
-                    for (String accessor : new String[]{"b1", "U"}) {
-                        Method method = info.getClass().getMethod(accessor);
-                        if (method.getReturnType() != String.class) continue;
-                        File file = fileFromString((String) method.invoke(info));
-                        if (isAnimatedFile(file)) {
-                            Log.i("TaplusPickedMedia", "WeChat emoji: animation resolved via " + accessor);
-                            return file;
-                        }
-                        if (file != null && file.isFile()) {
-                            byte[] header = readHeadFile(file);
-                            boolean wxgf = header != null && header.length >= 4
-                                    && header[0] == 'w' && header[1] == 'x' && header[2] == 'g' && header[3] == 'f';
-                            if (wxgf) {
-                                Log.i("TaplusPickedMedia", "WeChat emoji: WXGF original resolved via " + accessor);
+                    // The interface survives obfuscation while path accessors are renamed each build.
+                    // Inspect only String() members on the selected emoji model, and accept a path
+                    // only when its bytes identify an animation. Never scan neighbouring messages.
+                    Method[] accessors = field.getType().getMethods();
+                    java.util.Arrays.sort(accessors, java.util.Comparator.comparing(Method::getName));
+                    for (Method method : accessors) {
+                        if (java.lang.reflect.Modifier.isStatic(method.getModifiers())
+                                || method.getParameterCount() != 0 || method.getReturnType() != String.class) continue;
+                        try {
+                            File file = fileFromString((String) method.invoke(info));
+                            if (isAnimatedFile(file)) {
+                                Log.i("TaplusPickedMedia", "WeChat emoji: animation resolved through model interface");
                                 return file;
                             }
-                            Log.i("TaplusPickedMedia", "WeChat emoji: " + accessor + " returned an unsupported format");
-                        } else {
-                            Log.i("TaplusPickedMedia", "WeChat emoji: " + accessor + " returned no local file");
+                            if (file == null || !file.isFile()) continue;
+                            byte[] header = readHeadFile(file);
+                            if (header != null && header.length >= 4 && header[0] == 'w'
+                                    && header[1] == 'x' && header[2] == 'g' && header[3] == 'f') {
+                                Log.i("TaplusPickedMedia", "WeChat emoji: WXGF original resolved through model interface");
+                                return file;
+                            }
+                        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+                            // A failed metadata/cache getter must not hide another usable source.
                         }
                     }
                 }
@@ -2748,9 +2869,123 @@ public final class Bridge {
         List<String> out = new ArrayList<>();
         java.util.IdentityHashMap<Object, Boolean> seen = new java.util.IdentityHashMap<>();
         int[] budget = {160};
+        if (view != null && "com.ss.android.ugc.aweme".equals(view.getContext().getPackageName())) {
+            Object photo = selectedDouyinPhoto(view);
+            if (photo != null) {
+                Object flag = motionField(photo, "livePhotoType");
+                if (flag instanceof Number && ((Number) flag).intValue() > 0) {
+                    Object video = motionField(photo, "video");
+                    for (String name : new String[] {"a", "d", "b", "downloadAddr"}) {
+                        Object address = motionField(video, name);
+                        collectMotionPhotoVideos(address, true, true, 0, seen, budget, out);
+                    }
+                    if (out.isEmpty()) collectMotionPhotoVideos(video, true, true, 0, seen, budget, out);
+                }
+                Log.i("TaplusPickedMedia", "Douyin selected photo holder: livePhotoType=" + flag
+                        + " pairedSources=" + out.size());
+                return out;
+            }
+            Object commentPhoto = selectedDouyinCommentPhoto(view);
+            if (commentPhoto != null) {
+                Object liveVideo = motionField(commentPhoto, "g");
+                collectMotionPhotoVideos(motionField(liveVideo, "b"), true, true, 0, seen, budget, out);
+                Log.i("TaplusPickedMedia", "Douyin selected comment image: pairedSources=" + out.size());
+                return out;
+            }
+            Log.i("TaplusPickedMedia", "Douyin paired model unavailable view=" + view.getClass().getName());
+        }
         collectMotionPhotoVideos(view, false, false, 0, seen, budget, out);
         if (view != null) collectMotionPhotoVideos(view.getTag(), false, false, 0, seen, budget, out);
         return out;
+    }
+
+    /** The comment image's own listener carries its component and image index. */
+    private static Object selectedDouyinCommentPhoto(View selected) {
+        for (View current = selected; current != null;) {
+            View press = "com.ss.android.ugc.aweme.feed.ui.LongPressLayout".equals(current.getClass().getName())
+                    ? current : current.findViewById(2131389742);
+            Object single = motionField(motionField(press, "listener"), "l0");
+            if (single != null && single.getClass().getName().equals(
+                    "com.ss.android.ugc.aweme.comment.adapter.vh.components.ImageCommentComponent")
+                    && motionField(single, "LJII") == press) {
+                Object image = motionField(single, "LJI");
+                for (View leaf = selected; leaf != null && leaf != current;) {
+                    if (leaf == image) return douyinCommentImage(single, 0);
+                    ViewParent parent = leaf.getParent();
+                    leaf = parent instanceof View ? (View) parent : null;
+                }
+                if (image == current) return douyinCommentImage(single, 0);
+            }
+            Object listener = motionField(motionField(current, "mListenerInfo"), "mOnLongClickListener");
+            for (int wrap = 0; listener != null && wrap < 3; wrap++) {
+                Object component = motionField(listener, "a");
+                Object index = motionField(listener, "b");
+                if (component != null && component.getClass().getName().equals(
+                        "com.ss.android.ugc.aweme.comment.adapter.vh.components.ImagesCommentComponent")
+                        && index instanceof Integer) {
+                    int position = (Integer) index;
+                    Object items = motionField(component, "LJII");
+                    if (!(items instanceof List) || position < 0 || position >= ((List<?>) items).size()) return null;
+                    Object item = ((List<?>) items).get(position);
+                    if (motionField(item, "LIZ") != current) return null;
+                    return douyinCommentImage(component, position);
+                }
+                // Douyin wraps the item's original listener in ACListenerS1710S0100000_31.
+                listener = motionField(listener, "l0");
+            }
+            ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+            if (current == selected.getRootView()) break;
+        }
+        return null;
+    }
+
+    private static Object douyinCommentImage(Object component, int position) {
+        Object comment = motionField(motionField(motionField(component, "LIZJ"), "a"), "a");
+        if (comment == null || !comment.getClass().getName().equals(
+                "com.ss.android.ugc.aweme.comment.model.Comment")) return null;
+        try {
+            Object images = comment.getClass().getMethod("LLIZLLLIL").invoke(comment);
+            if (!(images instanceof List) || position < 0 || position >= ((List<?>) images).size()) return null;
+            Object photo = ((List<?>) images).get(position);
+            if (photo == null || !photo.getClass().getName().equals(
+                    "com.ss.android.ugc.aweme.comment.model.CommentImageStruct")) return null;
+            return photo;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { return null; }
+    }
+
+    private static Object selectedDouyinPhoto(View selected) {
+        View current = selected;
+        for (int depth = 0; current != null && depth < 16; depth++) {
+            Object values = motionField(current, "mKeyedTags");
+            if (values instanceof android.util.SparseArray) {
+                android.util.SparseArray<?> tags = (android.util.SparseArray<?>) values;
+                for (int index = 0; index < tags.size(); index++) {
+                    Object holder = tags.valueAt(index);
+                    // Horizon puts the holder on its own itemView. The selected leaf must
+                    // descend from that exact item, never from another page in the adapter.
+                    if (motionField(holder, "itemView") != current) continue;
+                    Object photo = motionField(motionField(holder, "struct"), "urlStruct");
+                    if (photo != null && "com.ss.ugc.aweme.ImageUrlStruct".equals(photo.getClass().getName()))
+                        return photo;
+                }
+            }
+            ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        return null;
+    }
+
+    private static Object motionField(Object node, String name) {
+        for (Class<?> owner = node == null ? null : node.getClass(); owner != null; owner = owner.getSuperclass()) {
+            try {
+                Field field = owner.getDeclaredField(name);
+                field.setAccessible(true);
+                return field.get(node);
+            } catch (NoSuchFieldException ignored) {
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) { return null; }
+        }
+        return null;
     }
 
     private static boolean motionPhotoName(String name) {
@@ -2799,17 +3034,25 @@ public final class Bridge {
             if (owner.getName().startsWith("android.") || owner.getName().startsWith("java.")) break;
             for (Field field : owner.getDeclaredFields()) {
                 if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) || !motionPhotoName(field.getName())
-                        || field.getType() != boolean.class && field.getType() != Boolean.class) continue;
-                try { field.setAccessible(true); motion |= Boolean.TRUE.equals(field.get(node)); }
-                catch (Exception | LinkageError ignored) { }
+                        || field.getType() != boolean.class && field.getType() != Boolean.class
+                            && field.getType() != int.class && field.getType() != Integer.class) continue;
+                try {
+                    field.setAccessible(true);
+                    Object flag = field.get(node);
+                    motion |= Boolean.TRUE.equals(flag) || flag instanceof Number && ((Number) flag).intValue() > 0;
+                } catch (Exception | LinkageError ignored) { }
             }
             for (Method method : owner.getDeclaredMethods()) {
                 if (java.lang.reflect.Modifier.isStatic(method.getModifiers()) || method.getParameterCount() != 0
                         || !method.getName().startsWith("is") && !method.getName().startsWith("get")
                         || !motionPhotoName(method.getName())
-                        || method.getReturnType() != boolean.class && method.getReturnType() != Boolean.class) continue;
-                try { method.setAccessible(true); motion |= Boolean.TRUE.equals(method.invoke(node)); }
-                catch (Exception | LinkageError ignored) { }
+                        || method.getReturnType() != boolean.class && method.getReturnType() != Boolean.class
+                            && method.getReturnType() != int.class && method.getReturnType() != Integer.class) continue;
+                try {
+                    method.setAccessible(true);
+                    Object flag = method.invoke(node);
+                    motion |= Boolean.TRUE.equals(flag) || flag instanceof Number && ((Number) flag).intValue() > 0;
+                } catch (Exception | LinkageError ignored) { }
             }
         }
         for (Class<?> owner = type; owner != null && owner != Object.class; owner = owner.getSuperclass()) {
@@ -6514,16 +6757,28 @@ public final class Bridge {
         return viewKind(view) == VIEW_KIND_COMPOSE;
     }
 
+    // Only the semantics owner is a virtual leaf. ComposeView wrappers and interop
+    // containers must still be walked, including when R8 renames the owner class.
+    public static boolean isComposeHost(View view) {
+        return view instanceof ViewGroup && (view.getClass().getName().contains("AndroidComposeView")
+                || isObfuscatedAndroidComposeView(view)
+                || findMethod(view.getClass(), "getSemanticsOwner") != null);
+    }
+
+    public static boolean walkComposeChildren(ViewGroup host, PointF point) {
+        if (host.getChildCount() == 0) return false;
+        if (point == null) return true;
+        View nativeHit = findDeepTouchView(host, point.x, point.y, true);
+        if (nativeHit == null || nativeHit == host) return false;
+        // Preserve native AndroidView results unless a virtual label covers the touch.
+        return composeContentAtPoint(host, point.x, point.y) == null;
+    }
+
     private static View resolveAndroidComposeView(View view) {
         if (view == null) {
             return null;
         }
-        String name = view.getClass().getName();
-        if (name.contains("AndroidComposeView")
-                || isObfuscatedAndroidComposeView(view)
-                || findMethod(view.getClass(), "getSemanticsOwner") != null) {
-            return view;
-        }
+        if (isComposeHost(view)) return view;
         if (view instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) view;
             for (int i = 0; i < vg.getChildCount(); i++) {
@@ -6532,7 +6787,7 @@ public final class Bridge {
                     return found;
                 }
             }
-            if (name.contains("ComposeView") && vg.getChildCount() > 0) {
+            if (view.getClass().getName().contains("ComposeView") && vg.getChildCount() > 0) {
                 return vg.getChildAt(0);
             }
         }
@@ -6780,6 +7035,147 @@ public final class Bridge {
         } catch (Throwable ignored) {
             return true;
         }
+    }
+
+    /** Read X's Media3 PlayerView through its declared Player interface. */
+    public static Uri selectedXPlayerSource(View view) {
+        if (view == null || !"com.twitter.android".equals(view.getContext().getPackageName())) return null;
+        return XComposeAdapter.get(view.getContext()).playerSource(view);
+    }
+
+    /** A visible Compose image or embedded player and its currently bound source. */
+    public static final class ComposeImage {
+        public final String key;
+        public final Rect bounds;
+        public final Uri source;
+
+        ComposeImage(String key, Rect bounds, Uri source) {
+            this.key = key;
+            this.bounds = bounds;
+            this.source = source;
+        }
+    }
+
+    public static List<ComposeImage> selectedComposeImages(View host) {
+        List<ComposeImage> out = new ArrayList<>();
+        selectedComposeNodes(host, null, out);
+        return out;
+    }
+
+    private static void collectXPlayerImages(View view, String path, Rect visible, int depth,
+                                             int[] budget, List<ComposeImage> out, XComposeAdapter adapter) {
+        if (view == null || depth > 40 || budget[0]-- <= 0 || !view.isShown() || view.getAlpha() <= 0.01f) return;
+        Rect bounds = new Rect();
+        if (!view.getGlobalVisibleRect(bounds) || !bounds.intersect(visible)) return;
+        Uri source = adapter.playerSource(view);
+        if (source != null) {
+            out.add(new ComposeImage("c.v" + path, bounds, source));
+            return;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount() && budget[0] > 0; i++)
+                collectXPlayerImages(group.getChildAt(i), path + "." + i, bounds, depth + 1, budget, out, adapter);
+        }
+    }
+
+    /** A visible text item in the unmerged Compose semantics tree. */
+    public static final class ComposeText {
+        public final String key;
+        public final Rect bounds;
+        public final String text;
+
+        ComposeText(String key, Rect bounds, String text) {
+            this.key = key;
+            this.bounds = bounds;
+            this.text = text;
+        }
+    }
+
+    /** Text and Coil images share the same visible semantics tree. */
+    public static void selectedComposeNodes(View host, List<ComposeText> texts, List<ComposeImage> images) {
+        selectedComposeNodes(host, texts, images, null);
+    }
+
+    private static void selectedComposeNodes(View host, List<ComposeText> texts, List<ComposeImage> images,
+                                             PointF point) {
+        if ((texts == null && images == null) || !isComposeHost(host)) return;
+        boolean xMedia = "com.twitter.android".equals(host.getContext().getPackageName());
+
+        Object root = getComposeUnmergedRoot(getComposeSemanticsOwner(host));
+        int[] origin = new int[2];
+        host.getLocationOnScreen(origin);
+        Rect visible = new Rect();
+        if (!host.getLocalVisibleRect(visible)) return;
+        visible.offset(origin[0], origin[1]);
+        XComposeAdapter adapter = XComposeAdapter.get(host.getContext());
+        if (xMedia && images != null) collectXPlayerImages(host, "", visible, 0, new int[] {1200}, images, adapter);
+        AccessibilityNodeProvider provider = null;
+        if (point == null) {
+            try { provider = host.getAccessibilityNodeProvider(); } catch (RuntimeException ignored) { }
+        }
+        collectComposeNodes(root, origin, visible, point, 0, new int[] {1200}, adapter, texts, images, provider);
+    }
+
+    // Compose resolves ancestor graphicsLayer alpha even when internal method names are stripped.
+    private static boolean hiddenComposeLayer(AccessibilityNodeProvider provider, Integer id, Rect bounds) {
+        if (provider == null || id == null) return false;
+        AccessibilityNodeInfo info = null;
+        try {
+            info = provider.createAccessibilityNodeInfo(id);
+            if (info == null || info.isVisibleToUser()) return false;
+            Rect reported = new Rect();
+            info.getBoundsInScreen(reported);
+            return Rect.intersects(bounds, reported);
+        } catch (RuntimeException | LinkageError ignored) {
+            return false;
+        } finally {
+            if (info != null) info.recycle();
+        }
+    }
+
+    private static void collectComposeNodes(Object node, int[] origin, Rect visible, PointF point, int depth,
+                                             int[] budget, XComposeAdapter adapter,
+                                             List<ComposeText> texts, List<ComposeImage> images, AccessibilityNodeProvider provider) {
+        if (node == null || depth > 40 || budget[0]-- <= 0) return;
+        Object config = adapter.config(node);
+        if (config == null) config = getComposeConfig(node);
+        if (isComposePasswordSemantics(config)) return;
+        if (point == null) {
+            ComposeNodePlan plan = getComposeNodePlan(node.getClass());
+            try {
+                if (plan.placed != null && Boolean.FALSE.equals(plan.placed.invoke(node))) return;
+                if (plan.transparent != null && Boolean.TRUE.equals(plan.transparent.invoke(node))) return;
+            } catch (ReflectiveOperationException ignored) { }
+        }
+        Rect bounds = getComposeNodeBounds(node, point == null);
+        if (bounds != null && !bounds.isEmpty()) {
+            bounds.offset(origin[0], origin[1]);
+            if (!bounds.intersect(visible) || (point != null && !bounds.contains((int) point.x, (int) point.y))) return;
+            Integer id = adapter.nodeId(node);
+            boolean hidden = hiddenComposeLayer(provider, id, bounds);
+            if (id == null) id = budget[0];
+            boolean boundImage = false;
+            if (!hidden && images != null) {
+                Uri source = null;
+                try { source = adapter.imageSource(node); } catch (RuntimeException | LinkageError ignored) { }
+                if (source != null) {
+                    images.add(new ComposeImage("c." + id, bounds, source));
+                    boundImage = true; // Image descriptions are not a second text control.
+                }
+            }
+            if (!hidden && !boundImage && texts != null) {
+                String[] text = new String[1];
+                extractFromSemanticsConfig(config, text, new boolean[1]);
+                if (!isMeaningfulUserText(text[0]))
+                    text[0] = extractTextFromLayoutNodeAttached(node, config);
+                if (isMeaningfulUserText(text[0]))
+                    texts.add(new ComposeText("t." + id, bounds, text[0]));
+            }
+        }
+        List<Object> children = getComposeChildren(node);
+        if (children != null) for (Object child : children)
+            collectComposeNodes(child, origin, visible, point, depth + 1, budget, adapter, texts, images, provider);
     }
 
     private static Bitmap extractBitmapFromComposeSemantics(Object node) {
@@ -7076,6 +7472,12 @@ public final class Bridge {
                         if (wantText && !TextUtils.isEmpty(best.text) && isMeaningfulUserText(best.text)) {
                             Bundle b = new Bundle();
                             b.putString("viewContent", best.text);
+                            if (best.bounds != null) {
+                                Rect screen = new Rect(best.bounds);
+                                if ("local".equals(space)) screen.offset(loc[0], loc[1]);
+                                if (screen.intersect(loc[0], loc[1], loc[0] + viewWidth, loc[1] + viewHeight))
+                                    b.putParcelable("taplus_compose_rect", screen);
+                            }
                             b.putInt("catchType", 1);
                             Log.i(TAG, "compose hit text=" + best.text.length() + " depth=" + best.depth);
                             return b;
@@ -7451,6 +7853,7 @@ public final class Bridge {
     }
 
     private static final class ComposeNodePlan {
+        Method transparent, placed;
         final Field unmergedBoolField;
         final Method[] preferredBoundsMethods;
         final Method[] fallbackBoundsMethods;
@@ -7644,8 +8047,14 @@ public final class Bridge {
             chMethod = null;
         }
         List<Method> chPrefix = new ArrayList<>();
+        Method transparent = null, placed = null;
         try {
             for (Method m : nodeClass.getMethods()) {
+                if (m.getParameterCount() == 0 && m.getReturnType() == boolean.class) {
+                    String name = m.getName();
+                    if (name.equals("isTransparent") || name.startsWith("isTransparent$")) transparent = m;
+                    if (name.equals("isPlaced") || name.startsWith("isPlaced$")) placed = m;
+                }
                 if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())
                         && m.getParameterCount() == 0
                         && m.getName().startsWith("getChildren")) {
@@ -7721,6 +8130,8 @@ public final class Bridge {
                 oneBoolList.toArray(new Method[0]),
                 lFields.toArray(new Field[0]));
         synchronized (sComposeNodePlanCache) {
+            plan.transparent = transparent;
+            plan.placed = placed;
             sComposeNodePlanCache.put(nodeClass, plan);
         }
         return plan;
@@ -7823,6 +8234,10 @@ public final class Bridge {
     }
 
     private static Rect getComposeNodeBounds(Object node) {
+        return getComposeNodeBounds(node, false);
+    }
+
+    private static Rect getComposeNodeBounds(Object node, boolean layout) {
         if (node == null) {
             return null;
         }
@@ -7831,6 +8246,8 @@ public final class Bridge {
             try {
                 Object boundsObj = m.invoke(node);
                 Rect r = toRectFromFourBox(boundsObj);
+                // An empty clipped rectangle must not fall back to uncut layout coordinates.
+                if (layout && r != null && m.getName().equals("getBoundsInRoot")) return r;
                 if (r != null && (r.width() > 0 || r.height() > 0)) {
                     return r;
                 }
@@ -8497,11 +8914,27 @@ public final class Bridge {
         }
     }
 
-    private static String getSemanticsKeyName(Object key) {        if (key == null) return null;
+    private static final Map<Class<?>, Method> SEMANTICS_KEY_NAME_METHODS = new java.util.HashMap<>();
+
+    private static Method semanticsKeyNameMethod(Class<?> type) {
+        synchronized (SEMANTICS_KEY_NAME_METHODS) {
+            if (SEMANTICS_KEY_NAME_METHODS.containsKey(type)) return SEMANTICS_KEY_NAME_METHODS.get(type);
+            Method method = null;
+            try {
+                method = type.getMethod("getName");
+                method.setAccessible(true);
+            } catch (Throwable ignored) {
+            }
+            SEMANTICS_KEY_NAME_METHODS.put(type, method);
+            return method;
+        }
+    }
+
+    private static String getSemanticsKeyName(Object key) {
+        if (key == null) return null;
         try {
-            Method m = key.getClass().getMethod("getName");
-            m.setAccessible(true);
-            Object res = m.invoke(key);
+            Method method = semanticsKeyNameMethod(key.getClass());
+            Object res = method == null ? null : method.invoke(key);
             if (res instanceof String && !TextUtils.isEmpty((String) res)) return (String) res;
         } catch (Throwable ignored) {
         }
@@ -12152,19 +12585,6 @@ public final class Bridge {
         try {
             target.cancelLongPress();
         } catch (Throwable ignored) {
-        }
-        try {
-            View decor = sLastTouchView != null ? sLastTouchView.getRootView() : null;
-            if (decor != null && sLastTouchPoint != null) {
-                long now = SystemClock.uptimeMillis();
-                MotionEvent cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL,
-                        sLastTouchPoint.x, sLastTouchPoint.y, 0);
-                decor.dispatchTouchEvent(cancel);
-                cancel.recycle();
-                Log.i(TAG, "sent ACTION_CANCEL to decor");
-            }
-        } catch (Throwable throwable) {
-            Log.w(TAG, "cancelAppLongPress failed", throwable);
         }
     }
 

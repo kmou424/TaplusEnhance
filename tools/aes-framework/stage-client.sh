@@ -1,8 +1,9 @@
 #!/system/bin/sh
 # Publish a regular tmpfs file: no per-app bind mount is needed.
 set -eu
+. "${0%/*}/mount-ns.sh"
 export PATH=/system/bin:/system/xbin
-nsenter -t 1 -m -- /system/bin/sh -eu -c '
+in_mount_ns 1 /system/bin/sh -eu -c '
     dir=/dev/taplus
     mkdir -p "$dir"
     chmod 0755 "$dir"

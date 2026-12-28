@@ -7,6 +7,9 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import java.util.WeakHashMap;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /** Called by the live AES client to prove the helper is defined by its loader. */
 public final class ClientHealth {
@@ -52,9 +55,27 @@ public final class ClientHealth {
     /** Either suppression switch can use the early client-side cancellation when AES is loaded. */
     public static boolean suppressAppHold(Activity activity) {
         if (activity == null) return false;
-        android.content.ContentResolver resolver = activity.getContentResolver();
-        return "true".equals(Settings.Global.getString(resolver, "taplus_enh_aes_suppress_app_hold"))
-                || "true".equals(Settings.Global.getString(resolver, "taplus_enh_suppress_app_hold"));
+        android.content.Context context = activity;
+        android.content.ContentResolver resolver = context.getContentResolver();
+        try {
+            if (!"true".equals(Settings.Global.getString(resolver, "taplus_enh_aes_suppress_app_hold"))
+                    && !"true".equals(Settings.Global.getString(resolver, "taplus_enh_suppress_app_hold"))) return false;
+            if (Settings.System.getInt(resolver, "content_catcher_network_enabled_content_extension", 0) != 1
+                    || Settings.System.getInt(resolver, "support_long_press_mode", 1) != 2) return false;
+            String pkg = activity.getPackageName();
+            if ("com.miui.personalassistant".equals(pkg) || "com.android.systemui".equals(pkg)
+                    || "com.miui.home".equals(pkg)) return false;
+            String raw = Settings.Global.getString(resolver, "taplus_blacklist");
+            if (raw == null || raw.trim().isEmpty()) return true;
+            JSONArray blocked = new JSONObject(raw).getJSONArray("taplus_blacklist");
+            for (int i = 0; i < blocked.length(); i++) {
+                if (pkg.equals(blocked.optString(i))) return false;
+            }
+            return true;
+        } catch (JSONException | RuntimeException unavailable) {
+            // Leave the app's gesture intact if capture eligibility cannot be determined.
+            return false;
+        }
     }
 
     public static int stationaryHoldDelay(Activity activity, int stockDelay) {
@@ -73,8 +94,8 @@ public final class ClientHealth {
         Hold hold = HOLDS.get(activity);
         if (action == MotionEvent.ACTION_POINTER_DOWN && event.getPointerCount() == 2 && pending
                 && hold == null && suppressAppHold(activity)) {
-            boolean strict = "true".equals(Settings.Global.getString(activity.getContentResolver(),
-                    "taplus_enh_suppress_app_hold"));
+            boolean strict = "true".equals(Settings.Global.getString(
+                    ((android.content.Context) activity).getContentResolver(), "taplus_enh_suppress_app_hold"));
             hold = new Hold(event.getDownTime(), strict, event,
                     ViewConfiguration.get(activity).getScaledTouchSlop());
             HOLDS.put(activity, hold);

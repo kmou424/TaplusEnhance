@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # Called before Zygote starts. Leave the stock framework in place on failure.
 set -eu
+. "${0%/*}/mount-ns.sh"
 mod=$1
 framework=$2
 expected=$3
@@ -14,5 +15,5 @@ esac
 chcon u:object_r:system_file:s0 "$overlay"
 cmp -s "$mod/client.jar" "$mod/system/etc/taplus/client.jar"
 /system/bin/sh "$mod/files/tools/stage-client.sh" "$mod/client.jar"
-nsenter -t 1 -m -- mount -o bind "$overlay" "$framework"
+in_mount_ns 1 mount -o bind "$overlay" "$framework"
 printf '%s\n' '附加模块自行挂载：已提供框架及客户端'

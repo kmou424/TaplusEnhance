@@ -1,5 +1,7 @@
 package com.taplus.enhance.copydirect
 
+import com.taplus.enhance.text.webUrls
+
 import android.net.Uri
 
 internal object RuleTemplate {

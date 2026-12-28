@@ -17,9 +17,9 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.widget.FrameLayout
-import com.taplus.enhance.popup.LayoutNode
+import com.taplus.enhance.model.LayoutNode
 import com.taplus.enhance.util.L
-import com.taplus.enhance.xposed.Runtime
+import com.taplus.enhance.runtime.Runtime
 import kotlin.math.hypot
 
 /** A live, transparent gesture window. The portal starts its pick only after release. */

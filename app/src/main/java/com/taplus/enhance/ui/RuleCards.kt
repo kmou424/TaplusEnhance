@@ -1,8 +1,14 @@
 package com.taplus.enhance.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -21,7 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -33,13 +39,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,19 +53,30 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.taplus.enhance.copydirect.CustomRules
 import com.taplus.enhance.copydirect.RuleFormat
+import top.yukonga.miuix.kmp.anim.folmeSpring
 import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
+import top.yukonga.miuix.kmp.basic.IconButton
+import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.InputField
 import top.yukonga.miuix.kmp.basic.PullToRefresh
+import top.yukonga.miuix.kmp.basic.SearchBarDefaults
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
+import top.yukonga.miuix.kmp.glass.glassPanel
+import top.yukonga.miuix.kmp.material.GlassDefaults
+import top.yukonga.miuix.kmp.material.GlassShape
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Delete
-import top.yukonga.miuix.kmp.icon.extended.Download
-import top.yukonga.miuix.kmp.icon.extended.UploadCloud
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.Download
+import top.yukonga.miuix.kmp.icon.symbol.UploadCloud
+import top.yukonga.miuix.kmp.symbol.toImageVector
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 // Layout adapted from KernelSU's Miuix ModuleItem (GPL-3.0).
@@ -71,6 +88,7 @@ internal fun RuleCard(
     onToggle: ((Boolean) -> Unit)? = null,
     action: String,
     onAction: (() -> Unit)?,
+    modifier: Modifier = Modifier,
 ) {
     val colors = MiuixTheme.colorScheme
     val tint = colors.onSurfaceContainer.copy(alpha = if (isSystemInDarkTheme()) 0.7f else 0.9f)
@@ -78,7 +96,7 @@ internal fun RuleCard(
     val hasDescription = entry.desc.isNotBlank()
     var expanded by rememberSaveable(entry.id) { mutableStateOf(false) }
     Card(
-        modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 12.dp),
+        modifier = modifier.fillMaxWidth(),
         insideMargin = PaddingValues(16.dp),
         onClick = if (hasDescription) ({ expanded = !expanded }) else null,
     ) {
@@ -105,9 +123,9 @@ internal fun RuleCard(
             Spacer(Modifier.weight(1f))
             val update = action == "更新"
             val icon = when (action) {
-                "删除" -> MiuixIcons.Regular.Delete
-                "更新" -> MiuixIcons.Regular.UploadCloud
-                "安装" -> MiuixIcons.Regular.Download
+                "删除" -> MiuixIcons.Symbol.Delete.toImageVector()
+                "更新" -> MiuixIcons.Symbol.UploadCloud.toImageVector()
+                "安装" -> MiuixIcons.Symbol.Download.toImageVector()
                 else -> null
             }
             CardAction(action, icon, 20, if (update) colors.tertiaryContainer.copy(alpha = 0.6f) else secondary,
@@ -151,32 +169,34 @@ internal fun RuleRepoList(
     onRefresh: () -> Unit,
     onDetails: (RuleFormat.Entry) -> Unit,
     onInstall: (RuleFormat.Entry) -> Unit,
+    padding: PaddingValues,
+    listState: LazyListState,
+    scroll: ScrollBehavior,
+    backdrop: LayerBackdrop,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     val keyword = query.trim()
     val filtered = entries.filter { it.name.contains(keyword, ignoreCase = true) || it.author.contains(keyword, ignoreCase = true) }
     val local = installed.associateBy { it.id }
-    val listState = rememberLazyListState()
     val pullToRefreshState = rememberPullToRefreshState()
-    Column(Modifier.fillMaxSize()) {
-        RepoSearchField(query, { query = it })
-        if (failure != null && entries.isNotEmpty()) {
-            Text("网络拉取失败，显示本地缓存", fontSize = 12.sp, textAlign = TextAlign.End,
-                color = MiuixTheme.colorScheme.error,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp))
-        }
+    val searchTop = padding.calculateTopPadding() + 12.dp
+    val listPadding = PaddingValues(start = 12.dp, end = 12.dp,
+        top = searchTop + SearchBarDefaults.InputFieldMinHeight + 18.dp,
+        bottom = padding.calculateBottomPadding() + 28.dp)
+    Box(Modifier.fillMaxSize()) {
         PullToRefresh(
+            modifier = Modifier.fillMaxSize().layerBackdrop(backdrop).background(MiuixTheme.colorScheme.surface),
+            topAppBarScrollBehavior = scroll,
             isRefreshing = refreshing,
             pullToRefreshState = pullToRefreshState,
             onRefresh = onRefresh,
             refreshTexts = listOf("继续下拉刷新", "松开立即刷新", "正在刷新…", "刷新完成"),
-            contentPadding = PaddingValues(top = 6.dp, bottom = 12.dp),
+            contentPadding = listPadding,
         ) {
             if (filtered.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.Center) {
                     when {
-                        loading -> CircularProgressIndicator(
-                            modifier = Modifier.semantics { stateDescription = "正在加载规则" })
+                        loading && entries.isEmpty() -> Text("正在加载规则…", color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
                         entries.isEmpty() && failure != null -> Text("网络拉取失败",
                             color = MiuixTheme.colorScheme.error)
                         entries.isEmpty() -> Text("仓库暂无有效规则", color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
@@ -185,7 +205,12 @@ internal fun RuleRepoList(
                 }
             } else {
                 LazyColumn(state = listState, modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = 6.dp, bottom = 12.dp)) {
+                    contentPadding = listPadding) {
+                    if (failure != null) item {
+                        Text("网络拉取失败，显示本地缓存", fontSize = 12.sp, textAlign = TextAlign.End,
+                            color = MiuixTheme.colorScheme.error,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp))
+                    }
                     items(filtered, key = { it.id }) { entry ->
                         val version = local[entry.id]?.version
                         val action = when {
@@ -194,23 +219,21 @@ internal fun RuleRepoList(
                             else -> "已安装"
                         }
                         RuleCard(entry, "查看参数", { onDetails(entry) }, action = action,
-                            onAction = if (action == "已安装") null else ({ onInstall(entry) }))
-                    }
-                    if (loading) item {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.semantics { stateDescription = "正在加载规则" })
-                        }
+                            onAction = if (action == "已安装") null else ({ onInstall(entry) }),
+                            modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 12.dp))
                     }
                 }
             }
+        }
+        Box(Modifier.padding(top = searchTop, start = 12.dp, end = 12.dp)) {
+            RepoSearchField(query, { query = it }, backdrop)
         }
     }
 }
 
 // InputField and the expanding cancel action follow AppMarket's SearchScreen (GPL-3.0).
 @Composable
-private fun RepoSearchField(query: String, onQueryChange: (String) -> Unit) {
+private fun RepoSearchField(query: String, onQueryChange: (String) -> Unit, backdrop: LayerBackdrop) {
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     var expanded by remember { mutableStateOf(false) }
@@ -221,19 +244,37 @@ private fun RepoSearchField(query: String, onQueryChange: (String) -> Unit) {
         keyboardController?.hide()
         Unit
     }
-    Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+    val size = SearchBarDefaults.InputFieldMinHeight
+    val glass = Modifier.glassPanel(
+        backdrop = backdrop, shape = GlassShape(size / 2),
+        style = GlassDefaults.style(isSystemInDarkTheme()), shading = false,
+        material = GlassTopAppBarDefaults.buttonMaterial(), stroke = GlassTopAppBarDefaults.buttonStroke(),
+    )
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically) {
         InputField(query = query, onQueryChange = onQueryChange, onSearch = { dismissSearchInput() },
             expanded = expanded, onExpandedChange = { expanded = it }, label = "搜索规则",
-            interactionSource = interactionSource, color = MiuixTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier.weight(1f).padding(horizontal = 12.dp).padding(bottom = 6.dp))
-        if (focused || query.isNotEmpty()) {
-            Text("取消", fontWeight = FontWeight.Bold, color = MiuixTheme.colorScheme.primary,
-                modifier = Modifier.padding(start = 4.dp, end = 16.dp, bottom = 6.dp)
-                    .clickable(interactionSource = null, indication = null) {
-                        onQueryChange("")
-                        expanded = false
-                        dismissSearchInput()
-                    })
+            interactionSource = interactionSource, color = Color.Transparent, trailingIcon = {},
+            modifier = Modifier.weight(1f).then(glass))
+        AnimatedVisibility(
+            visible = focused || query.isNotEmpty(),
+            enter = expandHorizontally(folmeSpring(0.9f, 0.38f), expandFrom = Alignment.End, clip = false),
+            exit = shrinkHorizontally(folmeSpring(0.9f, 0.38f), shrinkTowards = Alignment.End, clip = false),
+        ) {
+            val opacity = transition.animateFloat(label = "cancelOpacity") {
+                if (it == androidx.compose.animation.EnterExitState.Visible) 1f else 0f
+            }
+            IconButton(modifier = Modifier.padding(start = 8.dp).size(size).graphicsLayer {
+                compositingStrategy = CompositingStrategy.ModulateAlpha
+                alpha = opacity.value
+            }.then(glass), onClick = {
+                onQueryChange("")
+                expanded = false
+                dismissSearchInput()
+            }) {
+                Icon(MiuixIcons.Symbol.Close1.toImageVector(), "取消搜索", Modifier.size(22.dp),
+                    tint = MiuixTheme.colorScheme.onSurface)
+            }
         }
     }
 }

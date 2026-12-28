@@ -1,5 +1,7 @@
 package com.taplus.enhance.ui
 
+import com.taplus.enhance.compose.PortalTheme
+
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -24,9 +26,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.IntentCompat
-import com.taplus.enhance.popup.MediaCapture
+import com.taplus.enhance.model.MediaCapture
 import com.taplus.enhance.popup.MediaPreview
-import com.taplus.enhance.popup.MediaSource
+import com.taplus.enhance.media.MediaSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator

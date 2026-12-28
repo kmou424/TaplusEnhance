@@ -10,27 +10,18 @@ def edit(path, before, after):
     path.write_text(replace_once(path.read_text(), before, after))
 
 
-def add_layout_attach(interceptor):
+def add_health(interceptor, activity):
     text = interceptor.read_text()
     start = text.index('.method public constructor <init>(Landroid/app/Activity;)V\n')
     end = text.index('.end method', start)
     ctor = text[start:end]
     # The OEM constructor reuses both parameter registers later in its body.
     # Attach while p0/p1 still hold the interceptor and its Activity.
-    activity_store = re.search(
-        r'^    iput-object p1, p0, Lcom/miui/contentcatcher/Interceptor;->\w+:Landroid/app/Activity;\n',
-        ctor, re.MULTILINE)
-    if activity_store is None:
-        raise ValueError('Constructor does not store the original Activity parameter')
-    anchor = activity_store.group(0)
+    anchor = f'    iput-object p1, p0, {activity}\n'
     patched = replace_once(ctor, anchor, anchor + '''
     invoke-static/range {p0 .. p1}, Lcom/taplus/inject/PickedMedia;->attachLayout(Ljava/lang/Object;Landroid/app/Activity;)V
 ''')
     interceptor.write_text(text[:start] + patched + text[end:])
-
-
-def add_health(interceptor):
-    add_layout_attach(interceptor)
     with interceptor.open('a') as output:
         output.write('''
 .method public final taplusHealth(J)J
@@ -42,208 +33,72 @@ def add_health(interceptor):
 ''')
 
 
-def shennong_class(root, package, name):
-    # Apktool adds .1 on case-insensitive storage (I0/i0 and V0/v0 coexist).
-    for folder in (package, package + '.1'):
-        path = root / folder / (name + '.smali')
-        if path.is_file() and path.read_text().splitlines()[0].endswith(f' L{package}/{name};'):
+def one(text, pattern, role):
+    matches = list(re.finditer(pattern, text, re.MULTILINE))
+    if len(matches) != 1:
+        raise ValueError(f'Expected one AES {role}, found {len(matches)}')
+    return matches[0]
+
+
+def smali(root, descriptor):
+    # Apktool disambiguates case collisions (e.g. I0/i0) with a .1 suffix.
+    if not re.fullmatch(r'L[\w$]+(?:/[\w$]+)*;', descriptor):
+        raise ValueError(f'Invalid AES class {descriptor}')
+    name = descriptor[1:-1]
+    for folder in (name, name.replace('/', '.1/', 1)):
+        path = root / (folder + '.smali')
+        if path.is_file() and path.read_text().partition('\n')[0].endswith(' ' + descriptor):
             return path
-    raise ValueError(f'Missing AES class L{package}/{name};')
+    raise ValueError(f'Missing AES class {descriptor}')
 
 
-def patch_original_dispatch(interceptor, listener, dispatch):
-    # Both legacy callback clients pass the original event to the OEM detector.
-    header = '''.method public final dispatchTouchEvent(Landroid/view/MotionEvent;Landroid/view/View;Landroid/app/Activity;)Z
-    .locals 1'''
-    edit(interceptor, header, header.replace('.locals 1', '.locals 2'))
-    edit(interceptor, dispatch, '''    invoke-static {p1}, Lcom/taplus/inject/PickedMedia;->touch(Landroid/view/MotionEvent;)V
-''' + dispatch + f'''
-
-    iget-boolean v0, v0, {listener}->taplusHoldPending:Z
-    iget-object v1, p0, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    invoke-static {{v1, p1, p2, v0}}, Lcom/taplus/inject/ClientHealth;->gateAppHold(Landroid/app/Activity;Landroid/view/MotionEvent;Landroid/view/View;Z)Z
-    move-result v0
-    if-nez v0, :cond_2''')
+INTERCEPTOR = 'Lcom/miui/contentcatcher/Interceptor;'
+PRESS = '(Landroid/graphics/PointF;Landroid/graphics/PointF;Landroid/view/View;)Z'
 
 
-def patch(root):
+def patch_compose_groups(interceptor):
+    text = interceptor.read_text()
+    # The walkers' obfuscated signatures vary by OS/AES version. OS2 changed
+    # HashMap to Map and added a trailing Size to the recursive ViewGroup walk.
+    walkers = re.compile(
+        r'(?ms)^\.method [^\n]+\(Landroid/view/View;(?:'
+        r'Landroid/graphics/PointF;Landroid/graphics/PointF;Ljava/util/ArrayList;'
+        r'Ljava/util/(?:HashMap|Map);|'
+        r'Ljava/util/ArrayList;I(?:Landroid/util/Size;)?'
+        r')\)V\n.*?^\.end method')
+    patched = 0
+    def rewrite(match):
+        nonlocal patched
+        body = match.group(0)
+        group = re.search(r'^    instance-of (v[0-9]+), (v[0-9]+|p1), Landroid/view/ViewGroup;$', body, re.MULTILINE)
+        if group is None:
+            return body # The leaf fetcher has the same short signature but never walks children.
+        target, view = group.groups()
+        patched += 1
+        return body[:group.start()] + (
+            f'    invoke-static {{{view}}}, Lcom/taplus/inject/PickedMedia;->shouldHandleAsViewGroup(Landroid/view/View;)Z\n'
+            f'    move-result {target}') + body[group.end():]
+    text = walkers.sub(rewrite, text)
+    if patched != 2:
+        raise ValueError(f'Expected two content walkers, found {patched}')
+    interceptor.write_text(text)
+
+
+def patch(root, suppress_app_hold=False):
     base = root / 'com/miui/contentcatcher'
     interceptor = base / 'Interceptor.smali'
     text = interceptor.read_text()
-    # shennong (OS3, AES 3.1.2) shares the rubens callbacks but not its client layout.
-    shennong = False
-    if all(method in text for method in (
-            '.method public final notifyContentChange()V',
-            '.method public final setWebView(Landroid/view/View;Z)V')):
-        if '.field public d:Lu1/a;' in text:
-            patch_rubens(root, base, interceptor)
-            add_health(interceptor)
-            return
-        if '.field public d:Lv0/a;' not in text or '.field public final e:LZ/c;' not in text:
-            raise ValueError('Unsupported AES listener for notifyContentChange/setWebView')
-        shennong = True
-    # Resolve the fetcher in the same loader as the module client, not the APK loader.
-    fetcher = shennong_class(root, 'i0', 'b') if shennong else root / 'm/c.smali'
-    edit(fetcher, '''    const-string v5, "com.miui.catcherpatch.ViewContentFetcher"
-
-    invoke-virtual {v1}, Landroid/content/Context;->getClassLoader()Ljava/lang/ClassLoader;
-
-    move-result-object v1
-
-    const/4 v6, 0x1
-
-    invoke-static {v5, v6, v1}, Ljava/lang/Class;->forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;
-
-    move-result-object v1''', '''    const-class v1, Lcom/miui/catcherpatch/ViewContentFetcher;''')
-    if shennong:
-        listener_type = 'Lv0/a;'
-        listener = shennong_class(root, 'v0', 'a')
-        handler = shennong_class(root, 'v0', 'a$a')
-        press = 'n'
-        patch_original_dispatch(interceptor, listener_type,
-            '    invoke-virtual {v0, p2, p1}, Lv0/a;->c(Landroid/view/View;Landroid/view/MotionEvent;)V')
-    else:
-        listener_type = 'Lu/a;'
-        listener = root / 'u/a.smali'
-        handler = root / 'u/a$a.smali'
-        press = 'l'
-        touch = '    :cond_0\n    invoke-static {p1}, Landroid/view/MotionEvent;->obtain(Landroid/view/MotionEvent;)Landroid/view/MotionEvent;'
-        edit(interceptor, touch, touch.replace('    invoke-static',
-            '    invoke-static {p1}, Lcom/taplus/inject/PickedMedia;->touch(Landroid/view/MotionEvent;)V\n    invoke-static', 1))
-        # Gate the app event after the OEM detector has processed its own copy.
-        edit(interceptor, '''    invoke-virtual {v2, v1, p2}, Lu/a;->c(Landroid/view/MotionEvent;Landroid/view/View;)V
-
-    invoke-virtual {v1}, Landroid/view/MotionEvent;->getAction()I''', '''    invoke-virtual {v2, v1, p2}, Lu/a;->c(Landroid/view/MotionEvent;Landroid/view/View;)V
-
-    iget-boolean v2, v2, Lu/a;->taplusHoldPending:Z
-    iget-object v3, p0, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    invoke-static {v3, p1, p2, v2}, Lcom/taplus/inject/ClientHealth;->gateAppHold(Landroid/app/Activity;Landroid/view/MotionEvent;Landroid/view/View;Z)Z
-    move-result v2
-    if-nez v2, :cond_2
-
-    invoke-virtual {v1}, Landroid/view/MotionEvent;->getAction()I''')
-    edit(listener, '# instance fields', '# instance fields\n.field public taplusHoldPending:Z')
-    reset = '''.method public final a()V
-    .locals 6
-
-    const/4 v0, 0x0'''
-    edit(listener, reset, reset + f'\n    iput-boolean v0, p0, {listener_type}->taplusHoldPending:Z')
-    # Only the two-finger branch stores v2 here. Keep the stock single-finger delay.
-    store_view = f'    iput-object v2, v0, {listener_type}->q:Landroid/view/View;'
-    obtain = '    invoke-static {}, Landroid/os/Message;->obtain()Landroid/os/Message;'
-    edit(listener, store_view + '\n\n' + obtain, store_view + f'''
-
-    const/4 v3, 0x1
-    iput-boolean v3, v0, {listener_type}->taplusHoldPending:Z
-    invoke-static {{v8, v5}}, Lcom/taplus/inject/ClientHealth;->stationaryHoldDelay(Landroid/app/Activity;I)I
-    move-result v5
-
-''' + obtain)
-    capture = f'''    iget-object v3, p0, {listener_type}->m:Landroid/graphics/PointF;
-
-    invoke-virtual {{v1, p1, v3, v2}}, Lcom/miui/contentcatcher/Interceptor;->{press}(Landroid/graphics/PointF;Landroid/graphics/PointF;Landroid/view/View;)Z'''
-    edit(handler, capture, f'''    iget v3, p0, {listener_type}->f:I
-    const/4 v2, 0x2
-    if-ne v3, v2, :taplus_hold_complete
-    iget-object v3, p0, {listener_type}->o:Landroid/app/Activity;
-    invoke-static {{v3}}, Lcom/taplus/inject/ClientHealth;->acceptAppHold(Landroid/app/Activity;)V
-
-    :taplus_hold_complete
-    iget-object v2, p0, {listener_type}->q:Landroid/view/View;
-''' + capture)
-    gesture = '    move-object/from16 v8, p1\n\n    move-object/from16 v2, p3'
-    edit(interceptor, gesture, '    invoke-static {}, Lcom/taplus/inject/PickedMedia;->longPress()V\n' + gesture)
-    result_type = 'Lcom/miui/contentcatcher/Interceptor$e;' if shennong else 'Lcom/miui/contentcatcher/Interceptor$d;'
-    submitter = 'LZ/c;' if shennong else 'Ld/c;'
-    selected = f'    iget-object v1, v3, {result_type}->b:Landroid/os/Bundle;'
-    submit = f'    invoke-virtual {{v0, v1}}, {submitter}->f(Landroid/os/Bundle;)V'
-    edit(interceptor, selected + '\n\n' + submit, selected + f'''
-
-    iget-object v4, v3, {result_type}->a:Landroid/view/View;
-    iget-object v5, v7, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    invoke-static {{v5, v4, v1, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Ljava/lang/Object;)V
-
-''' + submit)
-    add_health(interceptor)
-    aurora = '.field public final t:Lmiui/contentcatcher/IViewContentFetcher;' in text
-    rodin = '.field public final s:Lmiui/contentcatcher/IViewContentFetcher;' in text
-    if aurora or rodin:
-        self_draw = '''    if-nez v0, :cond_6
-
-    goto :goto_1
-
-    :cond_6
-    invoke-virtual {v0, v14}, Landroid/os/Bundle;->getBoolean(Ljava/lang/String;)Z'''
-        edit(interceptor, self_draw, '''    iget-object v1, v7, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    invoke-static {v1, v8, v0}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
-    move-result-object v0
-
-''' + self_draw)
-    # shennong has the leaf fetcher as well as the direct hit path below.
-    if aurora or rodin or shennong:
-        leaf_method = 'b' if shennong else 'a'
-        leaf = f'''.method public final {leaf_method}(Landroid/view/View;Ljava/util/ArrayList;I)V
-    .locals 6'''
-        edit(interceptor, leaf, leaf.replace('.locals 6', '.locals 7') + '''
-
-    iget-object v6, p0, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;''')
-        leaf_result = '''    :goto_0
-    if-eqz p0, :cond_3
-
-    const-string p3, "isPureColor"'''
-        edit(interceptor, leaf_result, '''    :goto_0
-    invoke-static {v6, p1, p0}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
-    move-result-object p0
-
-    if-eqz p0, :cond_3
-
-    const-string p3, "isPureColor"''')
-    if not (aurora or rodin):
-        hit = '''    :goto_1
-    if-eqz v0, :cond_7
-
-    const-string v1, "isPureColor"'''
-        edit(interceptor, hit, '''    :goto_1
-    iget-object v1, v7, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    invoke-static {v1, p1, v0}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
-    move-result-object v0
-
-    if-eqz v0, :cond_7
-
-    const-string v1, "isPureColor"''')
-        pure = f'''    iget-object v2, v7, Lcom/miui/contentcatcher/Interceptor;->e:{submitter}
-
-    invoke-virtual {{v2, v1}}, {submitter}->f(Landroid/os/Bundle;)V
-
-    iget-object v1, v7, Lcom/miui/contentcatcher/Interceptor;->c:Lmiui/contentcatcher/sdk/Token;'''
-        edit(interceptor, pure, pure.replace('    invoke-virtual', '''    iget-object v3, v7, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    invoke-static {v3, p1, v0, v1, v7}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Landroid/os/Bundle;Ljava/lang/Object;)V
-
-    invoke-virtual''', 1))
-    web_view = 's' if shennong else 'r' if aurora else 'q' if rodin else 'p'
-    web_bitmap = f'''    :cond_d
-    const-string v1, "view_rect"
-
-    iget-object v2, v7, Lcom/miui/contentcatcher/Interceptor;->{web_view}:Landroid/view/View;'''
-    edit(interceptor, web_bitmap, web_bitmap.replace('    const-string', f'''    iget-object v1, v7, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    iget-object v2, v7, Lcom/miui/contentcatcher/Interceptor;->{web_view}:Landroid/view/View;
-    invoke-static {{v1, v2, v0, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Ljava/lang/Object;)V
-
-    const-string''', 1))
-    web_parent = 'Lq0/b;' if shennong else 'Lr/b;'
-    web = '''    :cond_8
-    const-string v7, "catchType"
-
-    invoke-virtual {v11, v7, v4}, Landroid/os/Bundle;->putInt(Ljava/lang/String;I)V'''
-    edit(base / 'interceptor/catcher/WebViewCatcher.smali', web, web.replace('    const-string', f'''    iget-object v8, p0, {web_parent}->h:Landroid/app/Activity;
-    invoke-static {{v8, p1, v11}}, Lcom/taplus/inject/PickedMedia;->fromSource(Landroid/app/Activity;Ljava/lang/String;Landroid/os/Bundle;)V
-
-    const-string''', 1))
-
-
-def patch_rubens(root, base, interceptor):
-    # Android 14 OS2 has different obfuscated call sites and uses the original MotionEvent.
-    edit(root / 'h1/g.smali', '''    const-string v4, "com.miui.catcherpatch.ViewContentFetcher"
+    activity = one(text, rf'^    iput-object p1, p0, ({INTERCEPTOR}->[\w$]+:Landroid/app/Activity;)$', 'activity store')[1]
+    press = one(text, r'^\.method public final ([\w$]+)' + re.escape(PRESS) + r'\n    \.locals \d+\n', 'long press')
+    leaf = one(text, r'^\.method public final [\w$]+\(Landroid/view/View;Ljava/util/ArrayList;I\)V\n'
+               r'    \.locals (6|10)$(?=(?:(?!^\.end method)[\s\S])*?"isPureColor")', 'leaf fetcher')
+    legacy = leaf[1] == '10'
+    surface_client = 'photoSurfaceMarker' in text
+    fetcher_type = one(text, r'^    invoke-static \{\}, (L[\w$/]+;)->[\w$]+\(\)Ljava/lang/Class;$', 'fetcher factory')[1]
+    fetcher = smali(root, fetcher_type)
+    # Resolve the fetcher in the module's loader, not the APK loader.
+    if legacy:
+        edit(fetcher, '''    const-string v4, "com.miui.catcherpatch.ViewContentFetcher"
 
     const/4 v5, 0x1
 
@@ -256,48 +111,295 @@ def patch_rubens(root, base, interceptor):
     invoke-static {v4, v5, v3}, Ljava/lang/Class;->forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;
 
     move-result-object v3''', '''    const-class v3, Lcom/miui/catcherpatch/ViewContentFetcher;''')
-    patch_original_dispatch(interceptor, 'Lu1/a;',
-        '    invoke-virtual {v0, p1, p2}, Lu1/a;->c(Landroid/view/MotionEvent;Landroid/view/View;)V')
-    listener = root / 'u1/a.smali'
+    else:
+        edit(fetcher, '''    const-string v5, "com.miui.catcherpatch.ViewContentFetcher"
+
+    invoke-virtual {v1}, Landroid/content/Context;->getClassLoader()Ljava/lang/ClassLoader;
+
+    move-result-object v1
+
+    const/4 v6, 0x1
+
+    invoke-static {v5, v6, v1}, Ljava/lang/Class;->forName(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;
+
+    move-result-object v1''', '''    const-class v1, Lcom/miui/catcherpatch/ViewContentFetcher;''')
+
+    dispatch = one(text, r'^\.method public final dispatchTouchEvent\(Landroid/view/MotionEvent;Landroid/view/View;Landroid/app/Activity;\)Z\n'
+                   r'    \.locals (1|4)\n[\s\S]*?^\.end method', 'dispatch')
+    body = dispatch[0]
+    call = one(body, r'^    invoke-virtual \{(v[02]), (\w+, \w+)\}, (L[\w$/]+;)->([\w$]+)'
+               r'(\(Landroid/view/(?:MotionEvent;Landroid/view/View|View;Landroid/view/MotionEvent);\)V)$', 'listener call')
+    receiver, args, listener_type, method, signature = call.groups()
+    original = dispatch[1] == '1'
+    event = 'p1' if original else 'v1'
+    expected = f'{event}, p2' if signature.startswith('(Landroid/view/MotionEvent;') else f'p2, {event}'
+    if args != expected or receiver != ('v0' if original else 'v2'):
+        raise ValueError('Unexpected AES event registers')
+    listener = smali(root, listener_type)
+    one(listener.read_text(), r'^\.method public final ' + re.escape(method + signature) + '$', 'listener method')
+    load = one(body, rf'iget-object {receiver}, p0, {INTERCEPTOR}->[\w$]+:{re.escape(listener_type)}\n\n'
+               rf'    if-eqz {receiver}, (:cond_\w+)', 'listener load')
+    touch = call[0] if original else '    invoke-static {p1}, Landroid/view/MotionEvent;->obtain(Landroid/view/MotionEvent;)Landroid/view/MotionEvent;'
+    body = replace_once(body, touch, '    invoke-static {p1}, Lcom/taplus/inject/PickedMedia;->touch(Landroid/view/MotionEvent;)V\n' + touch)
+    if suppress_app_hold:
+        if original:
+            body = replace_once(body, '.locals 1', '.locals 2')
+            skip = one(body, r'^    (:cond_\w+)\n    const/4 p0, 0x0\n\n    return p0', 'dispatch exit')[1]
+        else:
+            skip = load[1]
+        context = 'v1' if original else 'v3'
+        body = replace_once(body, call[0], call[0] + f'''
+
+    iget-boolean {receiver}, {receiver}, {listener_type}->taplusHoldPending:Z
+    iget-object {context}, p0, {activity}
+    invoke-static {{{context}, p1, p2, {receiver}}}, Lcom/taplus/inject/ClientHealth;->gateAppHold(Landroid/app/Activity;Landroid/view/MotionEvent;Landroid/view/View;Z)Z
+    move-result {receiver}
+    if-nez {receiver}, {skip}''')
+    patch_hold(root, listener, listener_type, press[1], legacy, suppress_app_hold)
+    start = body.index('\n', body.index('    .locals ')) + 1
+    body = body[:start] + f'''
+    iget-object v0, p0, {activity}
+    invoke-static {{v0}}, Lcom/taplus/inject/PickedMedia;->nativeHoldEnabled(Landroid/content/Context;)Z
+    move-result v0
+    if-nez v0, :taplus_native_hold_enabled
+    const/4 v0, 0x0
+    return v0
+    :taplus_native_hold_enabled
+''' + body[start:]
+    text = replace_once(text, dispatch[0], body)
+    text = replace_once(text, press[0], press[0] + '''
+    move-object/from16 v1, p1
+    invoke-static/range {p1 .. p3}, Lcom/taplus/inject/PickedMedia;->selectTouchPoint(Landroid/graphics/PointF;Landroid/graphics/PointF;Landroid/view/View;)Landroid/graphics/PointF;
+    move-result-object v0
+    if-nez v0, :taplus_hold_selected
+    const/4 v0, 0x0
+    return v0
+    :taplus_hold_selected
+    if-eq v0, v1, :taplus_touch_order_ready
+    move-object/from16 p2, v1
+    :taplus_touch_order_ready
+    move-object/from16 p1, v0
+''')
+    if not legacy:
+        gesture = '    move-object/from16 v8, p1\n\n    move-object/from16 v2, p3'
+        text = replace_once(text, gesture, '    invoke-static {}, Lcom/taplus/inject/PickedMedia;->longPress()V\n' + gesture)
+    interceptor.write_text(text)
+    patch_compose_groups(interceptor)
+    add_health(interceptor, activity)
+
+    # Follow the selected Bundle into its submitter; reuse the paired View read.
+    selected = one(text, rf'iget-object v0, v7, {INTERCEPTOR}->[\w$]+:(L[\w$/]+;)\s+(?:\.line \d+\s+)?'
+                   r'iget-object v1, v3, (L[\w$/]+;)->[\w$]+:Landroid/os/Bundle;\s+(?:\.line \d+\s+)?'
+                   r'(    invoke-virtual \{v0, v1\}, (\1->[\w$]+\(Landroid/os/Bundle;\)V))$', 'selected submission')
+    submit = selected[4]
+    view = one(text, rf'^    iget-object v4, v3, {re.escape(selected[2])}->[\w$]+:Landroid/view/View;$', 'selected view')[0]
+    edit(interceptor, selected[3], view + f'''
+    iget-object v5, v7, {activity}
+    invoke-static {{v5, v4, v1, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Ljava/lang/Object;)V
+''' + selected[3])
+    web_bitmap = one(text, r'^    const-string v1, "view_rect"\n\n(?:    \.line \d+\n)?'
+                     rf'    iget-object v2, v7, ({INTERCEPTOR}->[\w$]+:Landroid/view/View;)$', 'web view')
+    edit(interceptor, web_bitmap[0], f'''    iget-object v1, v7, {activity}
+    iget-object v2, v7, {web_bitmap[1]}
+    invoke-static {{v1, v2, v0, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Ljava/lang/Object;)V
+
+''' + web_bitmap[0])
+    web = base / 'interceptor/catcher/WebViewCatcher.smali'
+    source = web.read_text()
+    parent = one(source, r'^\.super (L[\w$/]+;)$', 'WebViewCatcher parent')[1]
+    web_activity = one(smali(root, parent).read_text(), r'^\.field (?:\w+ )+([\w$]+:Landroid/app/Activity;)$', 'web activity')[1]
+    bundle = 'v7' if legacy else 'v11'
+    key = 'v8' if legacy else 'v7'
+    anchor = one(source, rf'^    const-string {key}, "catchType"\n\n(?:    \.line \d+\n)?'
+                 rf'    invoke-virtual \{{{bundle}, {key}, v\d+\}}, Landroid/os/Bundle;->putInt\(Ljava/lang/String;I\)V$', 'web result')[0]
+    edit(web, anchor, f'''    iget-object v8, p0, {parent}->{web_activity}
+    invoke-static {{v8, p1, {bundle}}}, Lcom/taplus/inject/PickedMedia;->fromSource(Landroid/app/Activity;Ljava/lang/String;Landroid/os/Bundle;)V
+
+''' + anchor)
+    if legacy:
+        patch_legacy_results(interceptor, leaf[0], activity, submit)
+        return
+    self_draw_client = 'const-string v14, "isPureColor"' in text
+    if self_draw_client:
+        self_draw = '''    if-nez v0, :cond_6
+
+    goto :goto_1
+
+    :cond_6
+    invoke-virtual {v0, v14}, Landroid/os/Bundle;->getBoolean(Ljava/lang/String;)Z'''
+        if surface_client:
+            self_draw = self_draw.replace(':cond_6', ':cond_7')
+        edit(interceptor, self_draw, f'''    iget-object v1, v7, {activity}
+    invoke-static {{v1, v8, v0}}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
+    move-result-object v0
+
+''' + self_draw)
+    edit(interceptor, leaf[0], leaf[0].replace('.locals 6', '.locals 7') + f'''
+
+    iget-object v6, p0, {activity}''')
+    leaf_result = '''    :goto_0
+    if-eqz p0, :cond_3
+
+    const-string p3, "isPureColor"'''
+    edit(interceptor, leaf_result, '''    :goto_0
+    invoke-static {v6, p1, p0}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
+    move-result-object p0
+
+    if-eqz p0, :cond_3
+
+    const-string p3, "isPureColor"''')
+    if surface_client:
+        patch_surface_results(root, interceptor, activity, submit)
+    elif not self_draw_client:
+        hit = '''    :goto_1
+    if-eqz v0, :cond_7
+
+    const-string v1, "isPureColor"'''
+        edit(interceptor, hit, f'''    :goto_1
+    iget-object v1, v7, {activity}
+    invoke-static {{v1, p1, v0}}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
+    move-result-object v0
+
+    if-eqz v0, :cond_7
+
+    const-string v1, "isPureColor"''')
+        pure = f'    invoke-virtual {{v2, v1}}, {submit}'
+        edit(interceptor, pure, f'''    iget-object v3, v7, {activity}
+    invoke-static {{v3, p1, v0, v1, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Landroid/os/Bundle;Ljava/lang/Object;)V
+''' + pure)
+
+
+def patch_hold(root, listener, kind, press, legacy, suppress):
+    text = listener.read_text()
+    owner = re.escape(kind)
+    handler_type = one(text, rf'invoke-direct \{{\w+, p0\}}, (L[\w$/]+;)-><init>\({owner}\)V', 'gesture handler')[1]
+    handler = smali(root, handler_type)
+    capture = f'    invoke-virtual {{v1, p1, v3, v2}}, {INTERCEPTOR}->{press}{PRESS}'
+    callback = handler.read_text()
+    if callback.count(capture) != 1:
+        raise ValueError('Expected one AES gesture callback')
+    if legacy:
+        edit(handler, capture, '    invoke-static {}, Lcom/taplus/inject/PickedMedia;->longPress()V\n' + capture)
+    if not suppress:
+        return
+    activity = one(text, rf'iput-object p3, p0, ({owner}->[\w$]+:Landroid/app/Activity;)', 'listener activity')[1]
+    reset = one(text, r'^\.method public final [\w$]+\(\)V\n    \.locals [46]\n\n    const/4 v0, 0x0', 'listener reset')[0]
     edit(listener, '# instance fields', '# instance fields\n.field public taplusHoldPending:Z')
-    reset = '''.method public final a()V
-    .locals 4
+    edit(listener, reset, reset + f'\n    iput-boolean v0, p0, {kind}->taplusHoldPending:Z')
+    if legacy:
+        double = one(text, rf'^    \.line 19\n    iget-object p1, p0, {owner}->[\w$]+:Landroid/graphics/PointF;', 'two-finger hold')[0]
+        edit(listener, double, f'''    const/4 v0, 0x1
+    iput-boolean v0, p0, {kind}->taplusHoldPending:Z
 
-    const/4 v0, 0x0'''
-    edit(listener, reset, reset + '\n    iput-boolean v0, p0, Lu1/a;->taplusHoldPending:Z')
-    double_hold = '''    .line 19
-    iget-object p1, p0, Lu1/a;->k:Landroid/graphics/PointF;'''
-    edit(listener, double_hold, '''    const/4 v0, 0x1
-    iput-boolean v0, p0, Lu1/a;->taplusHoldPending:Z
-
-''' + double_hold)
-    edit(listener, '''    iget p0, p0, Lu1/a;->e:I
-
-    int-to-long v1, p0''', '''    iget v1, p0, Lu1/a;->e:I
-    iget-boolean v2, p0, Lu1/a;->taplusHoldPending:Z
+''' + double)
+        delay = one(text, rf'    iget p0, p0, ({owner}->[\w$]+:I)\n\n    int-to-long v1, p0', 'hold delay')
+        edit(listener, delay[0], f'''    iget v1, p0, {delay[1]}
+    iget-boolean v2, p0, {kind}->taplusHoldPending:Z
     if-eqz v2, :taplus_post_hold
-    iget-object v2, p0, Lu1/a;->o:Landroid/app/Activity;
-    invoke-static {v2, v1}, Lcom/taplus/inject/ClientHealth;->stationaryHoldDelay(Landroid/app/Activity;I)I
+    iget-object v2, p0, {activity}
+    invoke-static {{v2, v1}}, Lcom/taplus/inject/ClientHealth;->stationaryHoldDelay(Landroid/app/Activity;I)I
     move-result v1
     :taplus_post_hold
     int-to-long v1, v1''')
-    capture = '    invoke-virtual {v1, p1, v3, v2}, Lcom/miui/contentcatcher/Interceptor;->n(Landroid/graphics/PointF;Landroid/graphics/PointF;Landroid/view/View;)Z'
-    edit(root / 'u1/a$a.smali', capture, '''    iget-boolean v3, p0, Lu1/a;->taplusHoldPending:Z
+    else:
+        # Only the two-finger branch stores v2. The single-finger branch stores v1.
+        view = one(callback, rf'iget-object v2, p0, ({owner}->[\w$]+:Landroid/view/View;)', 'hold view')[1]
+        store = f'    iput-object v2, v0, {view}\n\n    invoke-static {{}}, Landroid/os/Message;->obtain()Landroid/os/Message;'
+        block = one(text, re.escape(store) + r'(?:(?!\n    :)[\s\S])*?'
+                    r'invoke-virtual [^\n]+->sendMessageDelayed\(Landroid/os/Message;J\)Z', 'two-finger timer')[0]
+        patched = block.replace('\n\n', f'\n    const/4 v3, 0x1\n    iput-boolean v3, v0, {kind}->taplusHoldPending:Z\n\n', 1)
+        if 'int-to-long v3, v1' in block:
+            # Newer clients load the delay after creating the message.
+            anchor = '    int-to-long v3, v1'
+            patched = replace_once(patched, anchor, f'''    iget-object v3, v0, {activity}
+    invoke-static {{v3, v1}}, Lcom/taplus/inject/ClientHealth;->stationaryHoldDelay(Landroid/app/Activity;I)I
+    move-result v1
+''' + anchor)
+        else:
+            if f'iget-object v8, v0, {activity}' not in text or 'int-to-long v1, v5' not in block:
+                raise ValueError('Unsupported AES timer registers')
+            patched = replace_once(patched, '    int-to-long v1, v5', '''    invoke-static {v8, v5}, Lcom/taplus/inject/ClientHealth;->stationaryHoldDelay(Landroid/app/Activity;I)I
+    move-result v5
+    int-to-long v1, v5''')
+        edit(listener, block, patched)
+    point = one(callback, rf'^    iget-object v3, p0, {owner}->[\w$]+:Landroid/graphics/PointF;$', 'hold point')[0]
+    edit(handler, point, f'''    iget-boolean v3, p0, {kind}->taplusHoldPending:Z
     if-eqz v3, :taplus_capture
-    iget-object v3, p0, Lu1/a;->o:Landroid/app/Activity;
-    invoke-static {v3}, Lcom/taplus/inject/ClientHealth;->acceptAppHold(Landroid/app/Activity;)V
+    iget-object v3, p0, {activity}
+    invoke-static {{v3}}, Lcom/taplus/inject/ClientHealth;->acceptAppHold(Landroid/app/Activity;)V
     :taplus_capture
-    invoke-static {}, Lcom/taplus/inject/PickedMedia;->longPress()V
-    iget-object v3, p0, Lu1/a;->m:Landroid/graphics/PointF;
-''' + capture)
-    leaf = '''.method public final a(Landroid/view/View;Ljava/util/ArrayList;I)V
-    .locals 10'''
+''' + point)
+
+
+def patch_surface_results(root, interceptor, activity, submit):
+    # AES 5.2.1 keeps the selected result, screenshot and async PixelCopy paths separate.
+    hit = '''    :goto_4
+    if-eqz v0, :cond_12
+
+    invoke-virtual {v0, v14}, Landroid/os/Bundle;->getBoolean(Ljava/lang/String;)Z'''
+    edit(interceptor, hit, hit.replace('    if-eqz', f'''    iget-object v1, v7, {activity}
+    invoke-static {{v1, v8, v0}}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
+    move-result-object v0
+
+    if-eqz''', 1))
+
+    # Give the pure-colour screenshot the same pick ID as its selected View result.
+    signature = '(Landroid/graphics/PointF;Landroid/graphics/PointF;Ljava/util/HashMap;)V'
+    extended = signature.replace(')V', 'Landroid/view/View;Landroid/os/Bundle;)V')
+    text = interceptor.read_text()
+    screenshot = one(text, r'^\.method public final ([\w$]+)' + re.escape(signature) + r'\n[\s\S]*?^\.end method', 'screenshot submission')
+    wrapper = screenshot[0].replace(' ' + screenshot[1] + signature, ' taplusScreenshot' + extended, 1)
+    anchor = '    invoke-virtual {p1, v0}, ' + submit
+    wrapper = replace_once(wrapper, anchor, f'''    iget-object v1, p0, {activity}
+    invoke-static {{v1, p4, p5, v0, p0}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Landroid/os/Bundle;Ljava/lang/Object;)V
+
+''' + anchor)
+    interceptor.write_text(text + '\n\n' + wrapper + '\n')
+    edit(interceptor, '    invoke-virtual {v7, v1, v2, v3}, Lcom/miui/contentcatcher/Interceptor;->' + screenshot[1] + signature,
+         '''    move-object v6, v0
+    move-object v5, v8
+    move-object v4, v3
+    move-object v3, v2
+    move-object v2, v1
+    move-object v1, v7
+    invoke-virtual/range {v1 .. v6}, Lcom/miui/contentcatcher/Interceptor;->taplusScreenshot''' + extended)
+
+    # Keep the exact SurfaceView weakly until the OEM's validated PixelCopy result arrives.
+    capture = one(text, r'^    invoke-direct/range \{v15 \.\. v20\}, (L[\w$/]+;)-><init>\(Landroid/view/Surface;IILandroid/graphics/Rect;Ljava/lang/String;\)V$', 'surface candidate')
+    candidate = capture[1]
+    callback, bridge = one(text, r'invoke-direct/range \{v1 \.\. v8\}, (L[\w$/]+;)-><init>\(L[\w$/]+;I'
+                           r'Ljava/util/ArrayList;Landroid/graphics/PointF;Landroid/graphics/PointF;Landroid/os/Handler;(L[\w$/]+;)\)V', 'surface callback').groups()
+    edit(smali(root, candidate), '# instance fields', '# instance fields\n.field public taplusView:Ljava/lang/ref/WeakReference;')
+    edit(interceptor, capture[0], capture[0] + f'''
+
+    new-instance v7, Ljava/lang/ref/WeakReference;
+    invoke-direct {{v7, v2}}, Ljava/lang/ref/WeakReference;-><init>(Ljava/lang/Object;)V
+    iput-object v7, v3, {candidate}->taplusView:Ljava/lang/ref/WeakReference;''')
+    path = smali(root, callback)
+    body = path.read_text()
+    result = one(body, rf'^    iget-object p1, p1, {re.escape(candidate)}->[\w$]+:Landroid/graphics/Rect;$', 'surface rect')[0]
+    link = one(body, rf'iget-object p0, p0, ({re.escape(callback)}->[\w$]+:{re.escape(bridge)})', 'surface bridge')[1]
+    target = one(smali(root, bridge).read_text(), rf'iput-object p1, p0, ({re.escape(bridge)}->[\w$]+:{INTERCEPTOR})', 'surface interceptor')[1]
+    edit(path, result, f'''    iget-object v6, p1, {candidate}->taplusView:Ljava/lang/ref/WeakReference;
+    if-eqz v6, :taplus_surface_result
+    invoke-virtual {{v6}}, Ljava/lang/ref/Reference;->get()Ljava/lang/Object;
+    move-result-object v6
+    check-cast v6, Landroid/view/View;
+    iget-object v7, p0, {link}
+    iget-object v7, v7, {target}
+    iget-object v8, v7, {activity}
+    invoke-static {{v8, v6, v3, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Ljava/lang/Object;)V
+    :taplus_surface_result
+''' + result)
+
+
+def patch_legacy_results(interceptor, leaf, activity, submit):
     edit(interceptor, leaf, leaf.replace('.locals 10', '.locals 11'))
     edit(interceptor, '''    const-string v0, "Interceptor_Catcher"
 
     if-nez p1, :cond_0
 
-    const-string p0, "view is null"''', '''    iget-object v10, p0, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
+    const-string p0, "view is null"''', f'''    iget-object v10, p0, {activity}
 
     const-string v0, "Interceptor_Catcher"
 
@@ -316,36 +418,21 @@ def patch_rubens(root, base, interceptor):
     if-eqz v1, :cond_7
 
     const-string v0, "isPureColor"'''
-    edit(interceptor, hit, hit.replace('    if-eqz', '''    iget-object v0, v7, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    invoke-static {v0, p1, v1}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
+    edit(interceptor, hit, hit.replace('    if-eqz', f'''    iget-object v0, v7, {activity}
+    invoke-static {{v0, p1, v1}}, Lcom/taplus/inject/PickedMedia;->attachmentResult(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;)Landroid/os/Bundle;
     move-result-object v1
 
     if-eqz''', 1))
-    pure = '    invoke-virtual {v2, v0}, Landroidx/lifecycle/l;->i(Landroid/os/Bundle;)V'
-    edit(interceptor, pure, '''    iget-object v5, v7, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    invoke-static {v5, p1, v1, v0, v7}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Landroid/os/Bundle;Ljava/lang/Object;)V
+    pure = '    invoke-virtual {v2, v0}, ' + submit
+    edit(interceptor, pure, f'''    iget-object v5, v7, {activity}
+    invoke-static {{v5, p1, v1, v0, v7}}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Landroid/os/Bundle;Ljava/lang/Object;)V
 ''' + pure)
-    selected = '    invoke-virtual {v0, v1}, Landroidx/lifecycle/l;->i(Landroid/os/Bundle;)V'
-    edit(interceptor, selected, '''    iget-object v4, v3, Lcom/miui/contentcatcher/Interceptor$e;->a:Landroid/view/View;
-    iget-object v5, v7, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    invoke-static {v5, v4, v1, v7}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Ljava/lang/Object;)V
-''' + selected)
-    web_bitmap = '''    :cond_c
-    const-string v1, "view_rect"'''
-    edit(interceptor, web_bitmap, '''    :cond_c
-    iget-object v1, v7, Lcom/miui/contentcatcher/Interceptor;->a:Landroid/app/Activity;
-    iget-object v2, v7, Lcom/miui/contentcatcher/Interceptor;->s:Landroid/view/View;
-    invoke-static {v1, v2, v0, v7}, Lcom/taplus/inject/PickedMedia;->fromView(Landroid/app/Activity;Landroid/view/View;Landroid/os/Bundle;Ljava/lang/Object;)V
-
-    const-string v1, "view_rect"''')
-    web = '''    :cond_8
-    const-string v8, "catchType"'''
-    edit(base / 'interceptor/catcher/WebViewCatcher.smali', web, '''    :cond_8
-    iget-object v8, p0, Lp1/b;->h:Landroid/app/Activity;
-    invoke-static {v8, p1, v7}, Lcom/taplus/inject/PickedMedia;->fromSource(Landroid/app/Activity;Ljava/lang/String;Landroid/os/Bundle;)V
-
-    const-string v8, "catchType"''')
 
 
 if __name__ == '__main__':
-    patch(pathlib.Path(sys.argv[1]))
+    try:
+        suppress_app_hold = len(sys.argv) > 2 and sys.argv[2].lower() == 'true'
+        patch(pathlib.Path(sys.argv[1]), suppress_app_hold)
+    except (ValueError, FileNotFoundError) as error:
+        print('Unsupported AES: ' + str(error), file=sys.stderr)
+        raise SystemExit(21)

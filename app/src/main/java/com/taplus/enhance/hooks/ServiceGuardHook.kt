@@ -1,9 +1,11 @@
 package com.taplus.enhance.hooks
 
+import com.taplus.enhance.reflect.*
+
 import android.content.Context
 import com.taplus.enhance.config.Config
 import com.taplus.enhance.util.L
-import com.taplus.enhance.xposed.Runtime
+import com.taplus.enhance.runtime.Runtime
 import io.github.libxposed.api.XposedInterface
 
 /**

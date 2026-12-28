@@ -5,16 +5,18 @@ export PATH=/system/bin:/system/xbin
 MOD=$1
 WORK="$MOD/files/patch-work"
 ROOT="$WORK/runtime"
-cleanup() { umount "$ROOT/proc" 2>/dev/null || :; umount "$ROOT/dev" 2>/dev/null || :; rm -rf "$WORK"; }
-mount -o rprivate none /
+# 20: unsupported framework, 21: unsupported AES, 22: runtime unavailable,
+# 23: old system overlay still active, 24: component generation failed.
+cleanup() { umount "$ROOT/proc" 2>/dev/null || :; umount "$ROOT/dev" 2>/dev/null || :; rm -rf "$WORK" || :; }
+mount -o rprivate none / || exit 22
 mkdir "$WORK"
 trap cleanup EXIT
 mkdir -p "$ROOT"
 tar -xzf "$MOD/files/runtime.tar.gz" -C "$ROOT"
 chmod 0755 "$ROOT/bin/"* "$ROOT/java/bin/java" "$ROOT/lib/ld-linux-aarch64.so.1"
 mkdir -p "$ROOT/dev" "$ROOT/proc" "$ROOT/tmp" "$ROOT/work" "$ROOT/tools"
-mount --bind /dev "$ROOT/dev"
-mount --bind /proc "$ROOT/proc"
+mount --bind /dev "$ROOT/dev" || exit 22
+mount --bind /proc "$ROOT/proc" || exit 22
 
 # Discover the framework on the active boot class path rather than guessing its partition.
 boot=${BOOTCLASSPATH:-}
@@ -25,7 +27,7 @@ if [ -z "$boot" ]; then
 fi
 [ -n "$boot" ] || {
     framework_candidates=$(find /system /system_ext /product /vendor -type f -name miui-framework.jar 2>/dev/null || :)
-    [ "$(printf '%s\n' "$framework_candidates" | sed '/^$/d' | wc -l)" -eq 1 ] || { echo '无法从启动类路径或系统分区唯一定位 MIUI 框架'; exit 1; }
+    [ "$(printf '%s\n' "$framework_candidates" | sed '/^$/d' | wc -l)" -eq 1 ] || { echo '无法从启动类路径或系统分区唯一定位 MIUI 框架'; exit 20; }
     boot=$framework_candidates
     framework=$boot
 }
@@ -34,7 +36,7 @@ if [ -z "$framework" ]; then
     IFS=:
     for path in $boot; do
         case "$path" in */miui-framework.jar)
-            [ -z "$framework" ] || { echo 'MIUI 框架路径不唯一'; exit 1; }
+            [ -z "$framework" ] || { echo 'MIUI 框架路径不唯一'; exit 20; }
             framework=$path ;;
         esac
     done
@@ -42,15 +44,16 @@ if [ -z "$framework" ]; then
 fi
 case "$framework" in
     /system/*|/system_ext/*|/product/*|/vendor/*) relative=${framework#/} ;;
-    *) echo "框架分区不受支持：$framework"; exit 1 ;;
+    *) echo "框架分区不受支持：$framework"; exit 20 ;;
 esac
-[ -f "$framework" ]
-# An update in /data/app does not stand in for the factory AES on the ROM.
+[ -r "$framework" ] || { echo "无法读取 MIUI 框架：$framework"; exit 20; }
+printf 'MIUI 框架路径：%s\n' "$framework"
+# Match the AES service's installed version, including a system-app update.
 aes=
 verify_manifest=0
 query_rc=0
 for attempt in 1 2 3; do
-    if packages=$(/system/bin/timeout 2 /system/bin/cmd package list packages -f --factory-only --user 0 com.miui.contentcatcher </dev/null 2> "$WORK/package-query.err"); then
+    if packages=$(/system/bin/timeout 2 /system/bin/cmd package list packages -f --user 0 com.miui.contentcatcher </dev/null 2> "$WORK/package-query.err"); then
         query_rc=0
         break
     else
@@ -61,22 +64,26 @@ for attempt in 1 2 3; do
 done
 if [ "$query_rc" -eq 0 ]; then
     aes=$(printf '%s\n' "$packages" | sed -n 's/^package:\(.*\)=com\.miui\.contentcatcher$/\1/p')
-    [ "$attempt" -eq 1 ] || printf '工厂包查询在第 %s 次尝试后恢复。\n' "$attempt"
-    printf '工厂包查询输出：%s\n' "$packages"
-else
-    printf '工厂包查询在 %s 次尝试后仍不可用，退出码：%s\n' "$attempt" "$query_rc"
-    [ -z "$packages" ] || printf '查询标准输出：%s\n' "$packages"
-fi
-if [ -s "$WORK/package-query.err" ]; then
-    printf '查询错误输出：\n'
-    cat "$WORK/package-query.err"
 fi
 case "$aes" in
-    /system/*|/system_ext/*|/product/*|/vendor/*) [ -f "$aes" ] || aes= ;;
+    /system/*|/system_ext/*|/product/*|/vendor/*|/data/app/*) [ -f "$aes" ] || aes= ;;
     *) aes= ;;
 esac
 if [ -z "$aes" ]; then
-    printf '从系统分区查找 AES 候选 APK，并在修补前核对清单包名。\n'
+    # Some ROMs reject the package-list Binder call while dumpsys still works.
+    /system/bin/timeout 3 /system/bin/dumpsys package com.miui.contentcatcher > "$WORK/aes-package.txt" 2> "$WORK/dumpsys.err" || :
+    package_path=$(sed -n 's/^[[:space:]]*codePath=//p' "$WORK/aes-package.txt" | head -n 1)
+    case "$package_path" in
+        /system/*|/system_ext/*|/product/*|/vendor/*|/data/app/*)
+            if [ -f "$package_path" ]; then
+                aes=$package_path
+            elif [ -f "$package_path/base.apk" ]; then
+                aes="$package_path/base.apk"
+            fi ;;
+    esac
+    [ -z "$aes" ] || verify_manifest=1
+fi
+if [ -z "$aes" ]; then
     : > "$WORK/aes-candidates"
     for partition in /system /system_ext /product /vendor; do
         for dir in "$partition/app" "$partition/priv-app"; do
@@ -85,17 +92,27 @@ if [ -z "$aes" ]; then
         done
     done
     candidates=$(sort -u "$WORK/aes-candidates")
-    printf 'AES 候选路径：\n%s\n' "$candidates"
     case "$candidates" in
         ''|*'
-'*) echo '无法唯一定位系统 AES APK'; exit 1 ;;
+'*)
+            echo '无法唯一定位系统 AES APK' >&2
+            [ -z "$candidates" ] || printf 'AES 候选路径：\n%s\n' "$candidates" >&2
+            [ "$query_rc" -eq 0 ] || printf 'AES 包查询失败（退出码 %s）。\n' "$query_rc" >&2
+            cat "$WORK/package-query.err" "$WORK/dumpsys.err" >&2
+            exit 21 ;;
     esac
     aes=$candidates
     verify_manifest=1
 fi
+printf 'AES 底包路径：%s\n' "$aes"
 sdk=$(getprop ro.build.version.sdk)
-case "$sdk" in ''|*[!0-9]*) echo '无法读取有效的 Android SDK 级别'; exit 1 ;; esac
+case "$sdk" in ''|*[!0-9]*) echo '无法读取有效的 Android SDK 级别'; exit 22 ;; esac
 fingerprint=$(getprop ro.build.fingerprint)
+suppress_app_hold=false
+for key in taplus_enh_suppress_app_hold taplus_enh_aes_suppress_app_hold; do
+    value=$(/system/bin/settings get global "$key" 2>/dev/null || :)
+    [ "$value" != true ] || suppress_app_hold=true
+done
 installed=${2:-/data/adb/modules/taplus_modules}
 case "$relative" in
     system/*) overlay="system/${relative#system/}" ;;
@@ -118,7 +135,7 @@ if [ -f "$installed_framework" ]; then
     if [ "$current_hash" = "$installed_hash" ]; then
         if [ -n "$saved_build" ] && [ "$saved_build" != "$fingerprint" ]; then
             echo '系统版本已变更，但仍只能看到旧框架叠加层，请先停用附加模块并重启。'
-            exit 1
+            exit 23
         fi
         stock_hash=$saved_stock
         framework_mode=migrate
@@ -138,8 +155,8 @@ if [ "$framework_mode" != reuse ]; then
     cp "$framework" "$ROOT/work/framework.jar"
 fi
 
-# Only rebuild the factory AES bytecode when its inputs change.
-client_key="$sdk $(file_hash "$aes") $(file_hash "$MOD/files/tools/patch_client.py")"
+# Only rebuild the selected AES bytecode when its inputs change.
+client_key="$sdk $(file_hash "$aes") $(file_hash "$MOD/files/tools/patch_client.py") $suppress_app_hold"
 cached_client="$installed/system/etc/taplus/client.jar"
 if [ "$framework_mode" != patch ] && [ "$client_key" = "$(read_marker client.base.key)" ] && [ -f "$cached_client" ]; then
     cp "$cached_client" "$ROOT/work/base-client.jar"
@@ -147,7 +164,13 @@ else
     cp "$aes" "$ROOT/work/aes.apk"
 fi
 cp "$MOD"/files/tools/* "$ROOT/tools/"
-chroot "$ROOT" /bin/env -i PATH=/bin HOME=/tmp TMPDIR=/tmp /bin/sh /tools/repair.sh "$sdk" "$verify_manifest" "$framework_mode"
+# Probe execution before patching; only report version commands if the probe fails.
+if ! chroot "$ROOT" /bin/env -i PATH=/bin HOME=/tmp TMPDIR=/tmp /bin/sh -c '/bin/python3 -V && /java/bin/java -version' > "$WORK/runtime-check.log" 2>&1; then
+    echo '无法启动补丁运行环境' >&2
+    cat "$WORK/runtime-check.log" >&2
+    exit 22
+fi
+chroot "$ROOT" /bin/env -i PATH=/bin HOME=/tmp TMPDIR=/tmp /bin/sh /tools/repair.sh "$sdk" "$verify_manifest" "$framework_mode" "$suppress_app_hold"
 
 mkdir -p "$WORK/overlay/$(dirname "$overlay")" "$WORK/overlay/system/etc/taplus"
 cp "$framework_output" "$WORK/overlay/$overlay"

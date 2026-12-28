@@ -1,6 +1,9 @@
 package com.taplus.enhance.hooks
 
+import com.taplus.enhance.reflect.*
+
 import android.content.Context
+import android.content.Intent
 import android.os.IInterface
 import android.provider.Settings
 import com.taplus.enhance.config.Config
@@ -46,6 +49,21 @@ object CatcherHook {
                     .getOrDefault(result)
             }
             L.i("Catcher", "getPageConfig hooked")
+        }
+
+        // DataHub has already queued the first result when it wakes an unregistered listener.
+        // The portal promotes this service in onCreate; request a foreground start from the outset.
+        cl.cls("p.c")?.method("b", Any::class.java, String::class.java, emptyArray<Class<*>>().javaClass,
+            Array<Any>::class.java)?.let { method ->
+            api.hook(method).intercept { chain ->
+                if (chain.getArg(1) != "startServiceAsUser") return@intercept chain.proceed()
+                val args = chain.getArg(3) as? Array<*> ?: return@intercept chain.proceed()
+                val intent = args.firstOrNull() as? Intent ?: return@intercept chain.proceed()
+                if (intent.`package` != Config.HOST || intent.action != "miui.intent.action.TEXT_CONTENT_EXTENSION") {
+                    return@intercept chain.proceed()
+                }
+                chain.proceed(arrayOf(chain.getArg(0), "startForegroundServiceAsUser", chain.getArg(2), args))
+            }
         }
 
         svc.methodsAny("onContentCatched").filter { it.parameterCount == 1 }.forEach { m ->

@@ -12,7 +12,7 @@
 
 「模块设置 → 附加模块 → 屏蔽手势」随下一次双指手势生效，无需执行热重载。
 
-安装失败时，安装器会尝试将诊断报告导出到 `Download/Taplus_AES_安装日志.txt`，无法写入时尝试 `/tmp/Taplus_AES_安装日志.txt`。停用或卸载模块后重启设备即可撤销叠加。
+安装过程和失败详情会输出到 Magisk／KernelSU 的安装界面及管理器安装日志，同时保存在模块目录的 `log/install.log`，不再向 Download 或 `/tmp` 导出安装报告。停用或卸载模块后重启设备即可撤销叠加。
 
 若 KernelSU 在 `Extracting module files` 后报告 `Invalid checksum`（issue #3），说明安装 ZIP 的内容校验失败，此时尚未运行本模块的 `customize.sh`，也尚未生成增强组件。请重新下载对应版本 ZIP，按同目录的 `.zip.sha256` 核对文件；不要解压后重新压缩。构建脚本会在产物落地前逐项核对 ZIP 的 CRC，并生成 SHA-256 校验文件。软重启或更换挂载方式不能修复损坏的 ZIP。如果文件大小及 SHA-256 与发布文件一致仍然报错，请保留原 ZIP 和管理器完整安装日志，进一步核对解压器或存储读取问题。
 
@@ -30,4 +30,6 @@
 | `files/` | 离线运行环境、辅助脚本、校验信息和运行状态文件 |
 | `system/` | 框架与客户端叠加文件 |
 
-模块详情保留功能介绍，并在开机校验后更新挂载状态。开发构建在项目 Android SDK chroot 内执行 `bash tools/aes-framework/build.sh <对应的传送门 APK>`，附加模块版本与该 APK 的版本名一致。
+模块详情保留功能介绍，并通过安装到 `/data/adb/service.d/taplus-aes-status.sh` 的开机脚本检查生效状态；检测只比较框架和客户端文件，不为显示状态挂载 `module.prop`。卸载模块时会移除该检查脚本。开发构建在项目 Android SDK chroot 内执行 `bash tools/aes-framework/build.sh <对应的传送门 APK>`，附加模块版本与该 APK 的版本名一致。
+
+模块通过 `module.prop` 中的 `updateJson=https://raw.githubusercontent.com/peacegm365/TaplusEnhance/main/update.json` 接入管理器的检查更新功能。检测信息来自 GitHub Raw，ZIP 从同一仓库的 GitHub Releases 下载。打包正式版时会在仓库根目录生成 `update.json`，其中 `versionCode` 为整数。发布时先将同版本 `Taplus-AES-Magisk-v<版本>.zip` 上传到最新 Release，再把生成的 `update.json` 提交到 GitHub 的 `main` 分支；仅在本地构建不会让线上检测信息生效。

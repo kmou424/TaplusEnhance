@@ -1,7 +1,11 @@
 package com.taplus.enhance.hooks
 
-import com.taplus.enhance.xposed.HostWorkers
-import com.taplus.enhance.xposed.Runtime
+import com.taplus.enhance.browser.BrowserRouting
+
+import com.taplus.enhance.reflect.*
+
+import com.taplus.enhance.runtime.HostWorkers
+import com.taplus.enhance.runtime.Runtime
 import android.content.Context
 import android.content.Intent
 import android.view.Gravity
@@ -20,7 +24,7 @@ import java.util.WeakHashMap
 /** Adds rule destinations to the host's clipboard and recognition windows without changing their results. */
 internal object CopyDirectBubbleHook {
     private val worker = HostWorkers.Worker()
-    private val rendered = WeakHashMap<Any, MutableSet<String>>()
+    private val rendered = WeakHashMap<View, Boolean>()
 
     private data class OcrCapture(val text: String, val searchText: String?)
     private val ocrCaptures = WeakHashMap<Any, OcrCapture>()
@@ -75,17 +79,29 @@ internal object CopyDirectBubbleHook {
             if (Runtime.retired) return
             val round = ++batch
             runCatching {
-                val input = text.trim()
-                if (input.isEmpty()) return@runCatching
                 val root = rootField.get(self) as? View ?: return@runCatching
                 val ctx = root.context
                 val groupId = ctx.resources.getIdentifier(if (fromClipboard) "ner_group" else "recommend_group", "id", ctx.packageName)
                 val group = root.findViewById<LinearLayout>(groupId) ?: return@runCatching
+                val marginId = ctx.resources.getIdentifier("item_card_margin_right", "dimen", ctx.packageName)
+                val margin = ctx.resources.getDimensionPixelSize(marginId)
+                // Invalidate old actions immediately, even if the next text matches nothing.
+                var removed = false
+                for (i in group.childCount - 1 downTo 0) {
+                    val card = group.getChildAt(i)
+                    if (rendered.remove(card) == null) continue
+                    card.animate().cancel()
+                    group.removeViewAt(i)
+                    removed = true
+                }
+                if (removed) group.layoutParams = group.layoutParams.apply { width -= margin }
+                val input = text.trim()
+                if (input.isEmpty()) return@runCatching
                 worker.execute {
                     runCatching {
                         val candidates = CopyDirectEngine.bubbleHits(ctx, input, fromClipboard = fromClipboard,
                             searchText = searchText).map { hit ->
-                            hit to BubbleIcon.localIcon(ctx, hit.intent, website = hit.browser)
+                            hit to BrowserRouting.localIcon(ctx, hit.intent, website = hit.browser)
                         }
                         if (candidates.isEmpty()) {
                             L.d("CopyDirectBubble", "no enabled, resolvable target for captured text (length=${input.length})")
@@ -95,24 +111,10 @@ internal object CopyDirectBubbleHook {
                             runCatching render@{
                                 if (round != batch || !root.isAttachedToWindow || finishing.getBoolean(self) ||
                                     currentText() != text) return@render
-                                val shown = rendered.getOrPut(self) { mutableSetOf() }
-                                val marginId = ctx.resources.getIdentifier("item_card_margin_right", "dimen", ctx.packageName)
-                                val margin = ctx.resources.getDimensionPixelSize(marginId)
-                                if (shown.isNotEmpty()) {
-                                    // This is a new pick: drop the previous row so its cards cannot be tapped again.
-                                    (0 until group.childCount).reversed()
-                                        .filter { group.getChildAt(it).visibility != View.GONE }
-                                        .forEach { group.removeViewAt(it) }
-                                    shown.clear()
-                                    val fresh = group.layoutParams as RelativeLayout.LayoutParams
-                                    fresh.width -= margin
-                                    group.layoutParams = fresh
-                                }
-                                val additions = candidates.filter { (hit, _) -> hit.bubbleKey !in shown }
-                                if (additions.isEmpty()) return@render
+                                val additions = candidates.distinctBy { it.first.bubbleKey }
                                 val layout = group.layoutParams as RelativeLayout.LayoutParams
                                 // Leave the host cards right-aligned; reserve actual hit-test space for our inset.
-                                if (shown.isEmpty()) layout.width += margin
+                                layout.width += margin
                                 group.gravity = Gravity.END
                                 group.layoutParams = layout
                                 additions.forEachIndexed { index, (hit, icon) ->
@@ -135,7 +137,7 @@ internal object CopyDirectBubbleHook {
                                         marginEnd = margin
                                     }
                                     group.addView(card, params)
-                                    shown.add(hit.bubbleKey)
+                                    rendered[card] = true
                                     card.doOnLayout {
                                         card.postDelayed({
                                             if (Runtime.retired || !card.isAttachedToWindow || finishing.getBoolean(self)) return@postDelayed
@@ -166,13 +168,34 @@ internal object CopyDirectBubbleHook {
                 ocrCaptures[self]?.takeIf { it === capture }?.text
             }
         }
+        fun refreshClipboard(self: Any) {
+            runCatching {
+                if (finishing.getBoolean(self)) return@runCatching
+                val text = clipboard.invoke(null) as? String ?: return@runCatching
+                enqueue(self, text, true) { clipboard.invoke(null) as? String }
+            }.onFailure { L.w("CopyDirectBubble", "clipboard text unavailable: ${it.javaClass.simpleName}") }
+        }
         api.hook(showClipboard).intercept { chain ->
             val result = chain.proceed()
-            val self = chain.getThisObject() ?: return@intercept result
-            runCatching {
-                (clipboard.invoke(null) as? String)?.let { text -> enqueue(self, text, true) { clipboard.invoke(null) as? String } }
-            }.onFailure { L.w("CopyDirectBubble", "clipboard text unavailable: ${it.javaClass.simpleName}") }
+            chain.getThisObject()?.let(::refreshClipboard)
             result
+        }
+        // 5.2.5 updates sClipboardContent but skips startClipboardTask while a window is open.
+        // The initial show hook still owns picks arriving before the group has been inflated.
+        val currentSplash = service.field("mSplashFloatView")
+        val showing = service.field("sIsClipboardViewShowing")
+        if (currentSplash != null && showing != null) {
+            service.method("onStartCommand", Intent::class.java, INT, INT)?.let { startCommand ->
+                api.hook(startCommand).intercept { chain ->
+                    val result = chain.proceed()
+                    val intent = chain.getArg(0) as? Intent
+                    if (!Runtime.retired && !intent?.getStringExtra("clipboard_data").isNullOrEmpty() &&
+                        showing.getBoolean(null)) {
+                        currentSplash.get(chain.getThisObject())?.let(::refreshClipboard)
+                    }
+                    result
+                }
+            }
         }
         api.hook(showRecognition).intercept { chain ->
             val result = chain.proceed()
@@ -187,6 +210,6 @@ internal object CopyDirectBubbleHook {
             }.onFailure { L.w("CopyDirectBubble", "recognized text unavailable: ${it.javaClass.simpleName}") }
             result
         }
-        L.i("CopyDirectBubble", "clipboard and long-press hooks installed")
+        api.log(android.util.Log.INFO, "CopyDirectBubble", "clipboard and long-press hooks installed")
     }
 }

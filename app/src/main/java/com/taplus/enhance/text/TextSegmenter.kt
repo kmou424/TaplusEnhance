@@ -1,6 +1,5 @@
 package com.taplus.enhance.text
 
-import com.taplus.enhance.copydirect.webUrls
 import java.text.BreakIterator
 import java.util.Locale
 

@@ -3,6 +3,7 @@
 MODDIR=${0%/*}
 export PATH=/system/bin:/system/xbin
 umask 077
+. "$MODDIR/files/tools/mount-ns.sh"
 mode=${1:-}
 mkdir -p "$MODDIR/log" || exit 1
 # 热重载只刷新状态与日志，不清理正在使用的媒体缓存。
@@ -19,12 +20,22 @@ client=/dev/taplus/client.jar
 mount_mode=$(cat "$MODDIR/files/mount.mode" 2>/dev/null)
 status=未就绪
 reason='未检测到完整的增强组件'
-if [ -n "$overlay" ] && [ -f "$overlay" ] &&
-    nsenter -t 1 -m -- cmp -s "$overlay" "$framework" &&
-    [ -f "$MODDIR/system/etc/taplus/client.jar" ] &&
-    nsenter -t 1 -m -- cmp -s "$MODDIR/system/etc/taplus/client.jar" "$client"; then
+visible_in() {
+    [ -f "$overlay" ] && [ -f "$MODDIR/system/etc/taplus/client.jar" ] &&
+        in_mount_ns "$1" cmp -s "$overlay" "$framework" &&
+        in_mount_ns "$1" cmp -s "$MODDIR/system/etc/taplus/client.jar" "$client"
+}
+zygotes=$(pidof zygote zygote64 zygote_next 2>/dev/null)
+if visible_in 1 && [ -n "$zygotes" ]; then
     status=已挂载
-    reason='文件校验通过，DEX 是否加载以传送门握手为准'
+    reason='init 与 Zygote 文件校验通过，DEX 是否加载以传送门握手为准'
+    for pid in $zygotes; do
+        if ! visible_in "$pid"; then
+            status=未就绪
+            reason="Zygote $pid 未看到匹配的框架和客户端"
+            break
+        fi
+    done
 fi
 
 log_mount_view() {
@@ -32,21 +43,21 @@ log_mount_view() {
     pid=$2
     if [ -z "$overlay" ] || [ ! -f "$overlay" ]; then
         framework_state=缺少叠加文件
-    elif nsenter -t "$pid" -m -- cmp -s "$overlay" "$framework"; then
+    elif in_mount_ns "$pid" cmp -s "$overlay" "$framework"; then
         framework_state=一致
     else
         framework_state=不可见或不一致
     fi
-    if ! nsenter -t "$pid" -m -- test -f "$client"; then
+    if ! in_mount_ns "$pid" test -f "$client"; then
         client_state=不可见
-    elif nsenter -t "$pid" -m -- cmp -s "$MODDIR/system/etc/taplus/client.jar" "$client"; then
+    elif in_mount_ns "$pid" cmp -s "$MODDIR/system/etc/taplus/client.jar" "$client"; then
         client_state=一致
     else
         client_state=不可读或不一致
     fi
     printf '运行环境：%s pid=%s namespace=%s 框架=%s 客户端=%s\n' \
         "$name" "$pid" "$(readlink "/proc/$pid/ns/mnt" 2>/dev/null)" "$framework_state" "$client_state"
-    nsenter -t "$pid" -m -- ls -ldZ "${client%/*}" "$client" 2>&1
+    in_mount_ns "$pid" ls -ldZ "${client%/*}" "$client" 2>&1
 }
 
 if [ -f "$MODDIR/files/framework.repair" ]; then
@@ -64,18 +75,18 @@ if [ -f "$MODDIR/files/framework.repair" ]; then
     fi
 fi
 
-# Magisk and KernelSU read module.prop for the module details page.
+# The packaged description is status-free. KernelSU's temporary description
+# override is cleared on reboot. Status detection itself is run from service.d;
+# do not bind-mount a generated module.prop for display on other managers.
 if [ -f "$MODDIR/module.prop" ]; then
     display_status='❌未挂载'
     [ "$status" != 已挂载 ] || display_status='✅已挂载。'
-    awk -v state="$display_status" '
-        /^description=/ { sub(/( [|] | )挂载状态：.*/, ""); print $0 " 挂载状态：" state; next }
-        { print }
-    ' "$MODDIR/module.prop" > "$MODDIR/files/module.prop.tmp" &&
-        mv "$MODDIR/files/module.prop.tmp" "$MODDIR/module.prop"
+    base_description=$(sed -n 's/^description=//p' "$MODDIR/module.prop" | head -n 1 | sed 's/ 挂载状态：.*$//')
+    display_description="$base_description 挂载状态：$display_status"
+    if [ -x /data/adb/ksud ]; then
+        KSU_MODULE=taplus_modules /data/adb/ksud module config set --temp override.description "$display_description" >/dev/null 2>&1 || :
+    fi
 fi
-# A hot install replaces module.prop with the packaged copy, so the status line is
-# rewritten on demand as well as at boot.
 if [ "$mode" = --status ]; then
     printf '状态刷新：%s（%s）\n' "$status" "$reason"
     exit 0
@@ -87,7 +98,7 @@ fi
     printf '挂载状态：%s（%s）\n' "$status" "$reason"
     printf '框架入口：%s；客户端入口：%s\n' "$framework" "$client"
     log_mount_view init 1
-    for pid in $(pidof zygote zygote64 zygote_next 2>/dev/null); do log_mount_view zygote "$pid"; done
+    for pid in $zygotes; do log_mount_view zygote "$pid"; done
     for pid in $(pidof com.miui.contentextension 2>/dev/null); do log_mount_view 传送门 "$pid"; done
 } >> "$MODDIR/log/patch.log"
 

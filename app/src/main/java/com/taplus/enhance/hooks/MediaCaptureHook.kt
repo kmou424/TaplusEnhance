@@ -1,5 +1,7 @@
 package com.taplus.enhance.hooks
 
+import com.taplus.enhance.reflect.*
+
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -9,12 +11,12 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
-import com.taplus.enhance.popup.MediaCapture
-import com.taplus.enhance.popup.MediaSource
+import com.taplus.enhance.model.MediaCapture
+import com.taplus.enhance.media.MediaSource
 import com.taplus.enhance.util.L
 import io.github.libxposed.api.XposedInterface
 import java.io.DataInputStream
-import com.taplus.enhance.ui.ShareCache
+import com.taplus.enhance.storage.ShareCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -41,7 +43,7 @@ object MediaCaptureHook {
         cl.cls("com.miui.contentextension.App")?.method("onCreate")?.let { method ->
             api.hook(method).intercept { chain ->
                 val result = chain.proceed()
-                (chain.getThisObject() as? Context)?.let { if (!com.taplus.enhance.xposed.Runtime.retired) register(it) }
+                (chain.getThisObject() as? Context)?.let { if (!com.taplus.enhance.runtime.Runtime.retired) register(it) }
                 result
             }
         }
@@ -72,7 +74,7 @@ object MediaCaptureHook {
                         val pkg = intent.getStringExtra("package")
                         android.util.Log.i("TaplusMediaRoute", "$pick layout received chars=${raw.length}")
                         rememberLayout(pick, pkg, raw)
-                        PortalIntentBall.updateLayout(pick, PopupHook.layoutNodes(raw))
+                        if (PortalIntentBall.isVisible()) PortalIntentBall.updateLayout(pick, PopupHook.layoutNodes(raw))
                         if (shortcutLayout?.let { it.pick == pick && it.packageName == pkg } == true) finishShortcutLayout(pick)
                         PopupHook.onLayout(pick, pkg, raw)
                         return

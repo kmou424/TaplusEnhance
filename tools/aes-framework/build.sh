@@ -24,6 +24,7 @@ JAVA=${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-arm64}
 SDK=${ANDROID_JAR:-/opt/android-sdk/platforms/android-37.0/android.jar}
 D8=${D8_JAR:-/opt/android-sdk/build-tools/37.0.0/lib/d8.jar}
 APKTOOL=${APKTOOL_JAR:-/tmp/apktool_2.9.3.jar}
+rm -rf "$WORK/classes" "$WORK/dex"
 mkdir -p "$WORK/classes" "$WORK/dex" "$ROOT/_out"
 runtime=$WORK/runtime
 rm -rf "$runtime"
@@ -46,11 +47,11 @@ sed "s/return \"0\.4\.113\";/return \"$version\";/" \
     "$SRC/interceptor/com/taplus/inject/ClientHealth.java" > "$WORK/ClientHealth.java"
 "$JAVA/bin/javac" --release 8 -classpath "$SDK" -d "$WORK/classes" \
     "$ROOT"/tools/aes/src/dev/dragshare/catcher/*.java \
-    "$ROOT"/app/src/main/java/com/taplus/inject/{FrameEncoder,AnimatedPng,AnimatedGif,AnimatedWebp}.java \
+    "$ROOT"/app/src/main/java/com/taplus/inject/{FrameEncoder,AnimatedGif}.java \
     "$ROOT/app/src/main/java/com/taplus/inject/GuideAsset.java" \
     "$ROOT/app/src/main/java/com/taplus/inject/ImageFormat.java" \
     "$ROOT/app/src/main/java/com/taplus/inject/MotionPhoto.java" \
-    "$SRC"/interceptor/com/taplus/inject/{AnimatedViewRecorder,BallTouch,LayoutCapture,LottieRaster,PickedMedia}.java \
+    "$SRC"/interceptor/com/taplus/inject/{AnimatedViewRecorder,BallTouch,CaptureDispatcher,LayoutCapture,LottieRaster,PickedMedia,PressSelection}.java \
     "$WORK/ClientHealth.java"
 "$JAVA/bin/jar" cf "$WORK/client-classes.jar" -C "$WORK/classes" com/taplus/inject -C "$WORK/classes" dev/dragshare/catcher
 "$JAVA/bin/java" -cp "$D8" com.android.tools.r8.D8 --min-api 29 --output "$WORK/dex" "$WORK/client-classes.jar"
